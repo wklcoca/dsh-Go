@@ -120,6 +120,24 @@ class DshService : Service() {
         super.onDestroy()
     }
 
+    // Swiping the app out of Recents is "close", not "background": stop the engine so its
+    // proot/node children cannot outlive the app process and be mistaken for a second engine
+    // on the next launch. Same path as the notification's 停止 (an in-flight unpack is left alone).
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val controller = RuntimeController.get(this)
+        // An unpack must keep this foreground service alive; leave it running.
+        if (controller.phase == RuntimeController.Phase.INSTALLING) {
+            super.onTaskRemoved(rootIntent)
+            return
+        }
+        if (controller.stopProcess()) {
+            running = false
+            stopForegroundCompat()
+        }
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
     private fun foreground(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)

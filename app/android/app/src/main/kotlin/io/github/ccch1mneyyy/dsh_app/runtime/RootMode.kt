@@ -1,7 +1,6 @@
 package io.github.ccch1mneyyy.dsh_app.runtime
 
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 /**
  * EXPERIMENTAL "real root" launch mode.
@@ -40,19 +39,9 @@ object RootMode {
      */
     fun granted(): Boolean = runSu("[ \"$(id -u)\" = 0 ]", 20)
 
-    private fun runSu(command: String, seconds: Long = 10): Boolean {
-        val su = suPath() ?: return false
-        return try {
-            val p = ProcessBuilder(su, "-c", command)
-                .redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null")))
-                .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).start()
-            try {
-                p.waitFor(seconds, TimeUnit.SECONDS) && p.exitValue() == 0
-            } finally {
-                if (p.isAlive) p.destroyForcibly()
-            }
-        } catch (_: Exception) { false }
-    }
+    // Every su child goes through the reviewed Java launcher in DshProcess.kt; this object
+    // only composes the fixed command text.
+    private fun runSu(command: String, seconds: Long = 10): Boolean = runSuCommand(command, seconds)
 
     fun quote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 

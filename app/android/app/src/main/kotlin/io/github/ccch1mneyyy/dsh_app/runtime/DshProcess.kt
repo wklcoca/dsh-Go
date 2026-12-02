@@ -620,3 +620,24 @@ internal fun syncFilesystems() {
     val code = sync.waitFor()
     if (code != 0) throw IOException("sync exited with $code")
 }
+
+/**
+ * Runs one fixed `su -c` command to completion as a Java ProcessBuilder child — the same
+ * reviewed launch contract as the engine launch and [syncFilesystems]: the Java child
+ * closes inherited fds, so API 26 configuration fds never leak into a root helper.
+ * [RootMode]'s fixed probe/stop/reclaim commands come through here instead of spawning a
+ * child of their own; the command text is composed there, this only launches it.
+ */
+internal fun runSuCommand(command: String, seconds: Long = 10): Boolean {
+    val su = RootMode.suPath() ?: return false
+    return try {
+        val p = ProcessBuilder(su, "-c", command)
+            .redirectOutput(ProcessBuilder.Redirect.to(File("/dev/null")))
+            .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).start()
+        try {
+            p.waitFor(seconds, TimeUnit.SECONDS) && p.exitValue() == 0
+        } finally {
+            if (p.isAlive) p.destroyForcibly()
+        }
+    } catch (_: Exception) { false }
+}

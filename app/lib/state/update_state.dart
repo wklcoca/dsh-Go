@@ -35,6 +35,17 @@ final updateClockProvider = Provider<DateTime Function()>((ref) => DateTime.now)
 /// Flutter's `appFlavor` (`--flavor arm64`); the native ABI is the fallback.
 final updateFlavorNameProvider = Provider<String?>((ref) => appFlavor);
 
+/// Whether this is a side-by-side preview build
+/// (`--dart-define=DSH_PREVIEW_BUILD=true`, `tooling/build-apk.sh --side`).
+///
+/// A preview carries its own package (`.preview`) and signing key but reads the
+/// same official release feed, so the official APK can never install over it.
+/// It therefore has no in-app self-update; the seam lets tests exercise that
+/// state without the build-time define.
+final updatePreviewBuildProvider = Provider<bool>(
+  (ref) => const bool.fromEnvironment('DSH_PREVIEW_BUILD'),
+);
+
 /// Where APKs are downloaded (app cache, so the system may reclaim it).
 final updateDirectoryProvider = Provider<Future<Directory> Function()>(
   (ref) =>
@@ -351,15 +362,20 @@ class AppUpdateController extends Notifier<AppUpdateState> {
   @override
   AppUpdateState build() {
     ref.onDispose(() => _cancel?.cancel());
+    final current = AppVersion.tryParse(AppInfo.version) ?? const AppVersion(0, 0, 0);
+    if (ref.read(updatePreviewBuildProvider)) {
+      // A side-by-side preview build (.preview, its own signing key) ships from
+      // the same official feed, so an official APK could never install over it.
+      // It has no in-app self-update: the same disabled state as a build without
+      // the installer plugin (no automatic check, no download, no install).
+      _loading = Future<void>.value();
+      return AppUpdateState(current: current, loaded: true, installable: false, autoCheck: false);
+    }
     _loading = _load();
     if (_noticeOnly) {
-      return AppUpdateState(
-        current: AppVersion.tryParse(AppInfo.version) ?? const AppVersion(0, 0, 0),
-        installable: false,
-        noticeOnly: true,
-      );
+      return AppUpdateState(current: current, installable: false, noticeOnly: true);
     }
-    return AppUpdateState(current: AppVersion.tryParse(AppInfo.version) ?? const AppVersion(0, 0, 0));
+    return AppUpdateState(current: current);
   }
 
   /// Completes once preferences, the installed version and startup cleanup are ready.

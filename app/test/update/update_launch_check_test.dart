@@ -11,6 +11,7 @@ import 'package:dsh_app/update/update_config.dart';
 import 'package:dsh_app/update/update_http.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_riverpod/misc.dart' show Override;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -46,7 +47,12 @@ String _release(String version) => jsonEncode({
   },
 });
 
-Future<ProviderContainer> _mount(WidgetTester tester, FakeHttp http, DateTime Function() clock) async {
+Future<ProviderContainer> _mount(
+  WidgetTester tester,
+  FakeHttp http,
+  DateTime Function() clock, {
+  List<Override> overrides = const [],
+}) async {
   // Keep a known offer in preferences so startup doesn't need filesystem I/O.
   SharedPreferences.setMockInitialValues({'update_latest': _release('1.2.0')});
   tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
@@ -68,6 +74,7 @@ Future<ProviderContainer> _mount(WidgetTester tester, FakeHttp http, DateTime Fu
         ),
         updateClockProvider.overrideWithValue(clock),
         starPromptGateProvider.overrideWithValue(false),
+        ...overrides,
       ],
     ),
   );
@@ -159,5 +166,23 @@ void main() {
     await tester.pumpAndSettle();
     expect(http.urls, [_manifest]);
     expect(sheet, findsNothing);
+  });
+
+  testWidgets('a preview build never auto-checks or opens an official update', (tester) async {
+    final http = FakeHttp({_manifest: (_, _) => _ReleaseResponse('1.3.0')});
+    final container = await _mount(
+      tester,
+      http,
+      () => DateTime.utc(2026, 11, 26),
+      overrides: [updatePreviewBuildProvider.overrideWithValue(true)],
+    );
+    final sheet = find.byType(UpdateSheet, skipOffstage: false);
+
+    // The launch delay elapses and the app is foregrounded: still nothing runs.
+    await tester.pump(_launchDelay);
+    await tester.pumpAndSettle();
+    expect(http.urls, isEmpty);
+    expect(sheet, findsNothing);
+    expect(container.read(appUpdateProvider).checkable, isFalse);
   });
 }

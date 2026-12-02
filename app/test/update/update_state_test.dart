@@ -172,6 +172,41 @@ void main() {
       expect(http.requests, isEmpty);
     });
 
+    test('a preview (side-by-side) build never checks, downloads or installs', () async {
+      // The preview carries its own package and key but reads the same official
+      // feed; an official APK could never install over it, so the updater is off
+      // even though the installer plugin is present. A stale cached offer must
+      // not revive it either.
+      SharedPreferences.setMockInitialValues({'update_latest': jsonEncode(_release())});
+      http.routes[_manifest] = (_, _) => textResponse(jsonEncode(_release()));
+      http.routes[_apkUrl] = fileRoute(_apk);
+      final c = ProviderContainer(
+        overrides: [
+          updateHttpProvider.overrideWithValue(http),
+          updateInstallerProvider.overrideWithValue(installer),
+          updateSourcesProvider.overrideWithValue(_sources),
+          updateClockProvider.overrideWithValue(() => now),
+          updateFlavorNameProvider.overrideWithValue(flavor),
+          updateDirectoryProvider.overrideWithValue(() async => dir),
+          updatePreviewBuildProvider.overrideWithValue(true),
+        ],
+      );
+      addTearDown(c.dispose);
+      final controller = await ready(c);
+      final state = c.read(appUpdateProvider);
+      expect(state.loaded, isTrue);
+      expect(state.installable, isFalse);
+      expect(state.autoCheck, isFalse);
+      expect(state.checkable, isFalse);
+      expect(state.hasUpdate, isFalse, reason: 'a cached offer is not read either');
+      expect(await controller.autoCheckIfDue(), isFalse);
+      expect(await controller.check(), UpdateCheckPhase.idle);
+      await controller.startDownload();
+      await controller.install();
+      expect(http.requests, isEmpty);
+      expect(installer.calls, isEmpty);
+    });
+
     test('switched off: no automatic check', () async {
       final c = container();
       final controller = await ready(c);
@@ -347,6 +382,30 @@ void main() {
       await controller.install();
       expect(c.read(appUpdateProvider).problem, UpdateProblem.signature);
       expect(installer.calls, isNot(contains('install')));
+    });
+
+    test('an APK from another package is refused and deleted before the installer', () async {
+      // The Flutter install step trusts the native `samePackage` flag; an
+      // official .dev APK in a .preview app must never reach the system.
+      http.routes[_manifest] = (_, _) => textResponse(jsonEncode(_release()));
+      http.routes[_apkUrl] = fileRoute(_apk);
+      installer.inspection = const ApkInspection(
+        valid: true,
+        packageName: 'io.github.ccch1mneyyy.dsh_app.dev',
+        versionName: '1.2.0',
+        versionCode: 9,
+        samePackage: false,
+        signatureMatches: true,
+      );
+      final c = container();
+      final controller = await ready(c);
+      await controller.check();
+      await controller.startDownload();
+      await controller.install();
+      expect(c.read(appUpdateProvider).problem, UpdateProblem.notDsh);
+      expect(installer.calls, isNot(contains('install')));
+      expect(File('${dir.path}/dsh-go-1.2.0-arm64.apk').existsSync(), isFalse,
+          reason: 'a foreign package is discarded like a checksum failure');
     });
 
     test('cancelled in the system dialog → back to ready; system-reported conflicts map to problems', () async {

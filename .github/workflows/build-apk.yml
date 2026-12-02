@@ -141,6 +141,12 @@ jobs:
           DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
         run: flutter test --no-pub --dart-define=DSH_PREVIEW_BUILD=true test/performance/performance_state_test.dart
 
+      - name: Check preview update isolation
+        working-directory: app
+        env:
+          DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
+        run: flutter test --no-pub test/update/update_state_test.dart test/update/update_launch_check_test.dart
+
       - name: Check Android runtime ownership and recovery
         working-directory: app/android
         run: >-

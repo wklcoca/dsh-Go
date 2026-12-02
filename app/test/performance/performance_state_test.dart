@@ -140,14 +140,15 @@ void main() {
     });
 
     test('heat and recovery derive current defaults without persisting them', () async {
+      const preview = bool.fromEnvironment('DSH_PREVIEW_BUILD');
       start(tier: DeviceTier.high);
       await loaded(container);
-      expect(container.read(settingsProvider).autoStartLocal, isTrue);
+      expect(container.read(settingsProvider).autoStartLocal, !preview);
       channel.events.add(snapshot(DeviceTier.high, hot: true, sequence: 2));
       expect(container.read(settingsProvider).autoStartLocal, isFalse);
       expect(container.read(petPrefsProvider).packId, noPetId);
       channel.events.add(snapshot(DeviceTier.high, sequence: 3));
-      expect(container.read(settingsProvider).autoStartLocal, isTrue);
+      expect(container.read(settingsProvider).autoStartLocal, !preview);
       expect(container.read(petPrefsProvider).packId, defaultPetId);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.containsKey('auto_start_local'), isFalse);

@@ -496,6 +496,14 @@
         }
       }
     },
+    "list-subagent-models-clarity.diff": {
+      "0.2.2-rc.1": {
+        "node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js": {
+          "after": "315cb0ca8a8890010bdf7250c51f479c3dfde43cef75830e3b268d703674be5d",
+          "before": "e73d2fb1753421bfd80e8adf38a3cafe93a4fa2516e07f9764279a880821734e"
+        }
+      }
+    },
     "messages-usage-evidence.diff": {
       "0.2.2-rc.1": {
         "node_modules/@deepseek-ai/dsh-llm-deepseek/lib/index.js": {
@@ -3206,7 +3214,8 @@
       "ohos-skill-root-events.diff",
       "ohos-piai-empty-models.diff",
       "projection-current-state.diff",
-      "brotli-packed-dictionary.diff"
+      "brotli-packed-dictionary.diff",
+      "list-subagent-models-clarity.diff"
     ],
     "ohos": [
       "cordis-effect-dispose-completion.diff",

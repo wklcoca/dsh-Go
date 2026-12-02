@@ -173,6 +173,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         "tawcEngineEnabled" to tawcEngine().enabled,
         "tawcEngineAvailable" to (tawcEngineUnavailable() == null),
         "tawcEngineActive" to (process?.executionMode == "tawcroot"),
+        "rootModeEnabled" to rootModeEnabled(),
+        "rootModeAvailable" to RootMode.available(),
+        "rootModeActive" to (process?.rootMode == true),
         "tawcRecoveryAvailable" to (failure?.prootCompatibilityFailure == true && !currentModeSafe() &&
             tawcEngine().saved != true && tawcEngineUnavailable() == null),
         "currentExecutionMode" to process?.executionMode,
@@ -233,6 +236,16 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         emitStatus()
     }
 
+    private fun rootModeEnabled(): Boolean = prefs.getBoolean(K_ROOT_MODE, false)
+
+    /** Experimental: launch proot through su as real uid 0. Takes effect on the next start. */
+    @Synchronized fun setRootMode(enabled: Boolean) {
+        check(process == null && phase !in setOf(Phase.STARTING, Phase.RUNNING, Phase.STOPPING, Phase.INSTALLING) && !resetting) { "stop the engine before changing root mode" }
+        check(!enabled || RootMode.available()) { "this device has no root (su)" }
+        prefs.edit().putBoolean(K_ROOT_MODE, enabled).apply()
+        emitStatus()
+    }
+
     /** Selects a separate workspace index for the next launch; never opens either index here. */
     fun setWorkspaceRecovery(enabled: Boolean, onDone: (Throwable?) -> Unit) {
         worker.execute {
@@ -277,9 +290,18 @@ class RuntimeController private constructor(private val app: Context) : DshProce
             try {
                 log("[dsh-app] unpacking runtime ${manifest.runtimeVersion} (${manifest.abi})", "system")
                 val started = System.currentTimeMillis()
-                if (installer.rootfs.exists() &&
-                    !DshProcess(app, manifest, installer.rootfs, this).killStrays()) {
-                    throw RuntimeUpgradeBlocked("running")
+                if (installer.rootfs.exists()) {
+                    val hadRootMarker = !java.nio.file.Files.notExists(
+                        File(installer.baseDir, ".root-dirty").toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS,
+                    )
+                    if (!DshProcess(app, manifest, installer.rootfs, this).killStrays()) {
+                        throw RuntimeUpgradeBlocked("running")
+                    }
+                    // Older root builds could clear their marker without reclaiming engine files.
+                    // A marked launch already reclaims these paths in killStrays().
+                    if (!hadRootMarker && rootModeEnabled() && RootMode.available()) {
+                        check(RootMode.reclaimEngine(installer.rootfs)) { "could not reclaim root-owned engine paths; stop the engine and retry" }
+                    }
                 }
                 if (dropKept) log("[dsh-app] installing without what could not be kept", "system")
                 installer.install(dropKept) { done, total ->
@@ -582,6 +604,9 @@ class RuntimeController private constructor(private val app: Context) : DshProce
             var launched: DshProcess? = null
             var siwcStore: SiwcStoreBridge? = null
             try {
+                check(DshProcess(app, manifest, installer.rootfs, this).recoverRootLaunch()) {
+                    "root runtime cleanup incomplete; restore root permission and retry"
+                }
                 try {
                     installer.cleanupCommittedUpgrade()
                 } catch (e: Exception) {
@@ -670,7 +695,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 val direct = directEngine()
                 val tawc = tawcEngine()
                 p.start(env, if (storage) PhoneStorage.binds() else emptyList(), safe, phone, direct.requested, direct.failed, searchOverlay, authOverlay, speechOverlay,
-                    tawcEngine = tawc.saved == true, tawcFailed = tawc.failed) { actualDirect ->
+                    tawcEngine = tawc.saved == true, tawcFailed = tawc.failed, rootEnabled = rootModeEnabled()) { actualDirect ->
                     // SafeMode.prepare writes its own briefing; leave the original home untouched.
                     if (!safe) GuestSetup.writeAgentsMd(
                         installer.rootfs, storage, phone && PhoneControl.switchedOn(app), pendingVisualReplies, actualDirect,
@@ -1305,6 +1330,8 @@ class RuntimeController private constructor(private val app: Context) : DshProce
         private const val K_TAWC_ENGINE = "tawcEngine"
         /** Runtime version tawcroot failed to start DSH with. */
         private const val K_TAWC_FAILED = "tawcEngineFailedRuntime"
+        /** Experimental real-root launch (through su); applies on the next engine start. */
+        private const val K_ROOT_MODE = "rootMode"
         private const val MAIN_FAILURE_LOG = "failure-normal.log"
         private const val LATEST_FAILURE_LOG = "failure-latest.log"
 

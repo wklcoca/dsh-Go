@@ -8,8 +8,12 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Side-by-side test builds (tooling/build-apk.sh --side) install next to the existing root app.
+val sideBuild = providers.environmentVariable("DSH_SIDE_BUILD").orNull == "1"
+val packageSuffix = if (sideBuild) ".preview" else ".dev"
+val signingProperties = if (sideBuild) "key-preview.properties" else "key.properties"
 val keyProps = Properties().apply {
-    rootProject.file("key.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+    rootProject.file(signingProperties).takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 
 // Debug builds use the release key only when it is all there; they are never the build
@@ -19,12 +23,7 @@ val hasWholeReleaseKey = listOf("storeFile", "keyAlias").all { !keyProps.getProp
     listOf("storePassword", "keyPassword").all { !keyProps.getProperty(it).isNullOrEmpty() } &&
     file(keyProps.getProperty("storeFile")).exists()
 
-// Side-by-side test builds (tooling/build-apk.sh --side): their own package and launcher
-// name, so they install next to the released app instead of over it. Same signing key.
-val sideBuild = providers.environmentVariable("DSH_SIDE_BUILD").orNull == "1"
-val sideSuffix = ".test"
-// Static shortcuts name their target package literally; a side build's release
-// resources get a copy naming its own (registered further down).
+// Static shortcuts name their target package literally; generate the matching resources.
 abstract class SideShortcuts : DefaultTask() {
     @get:InputFile abstract val source: RegularFileProperty
     @get:Input abstract val suffix: Property<String>
@@ -73,8 +72,8 @@ android {
 
     defaultConfig {
         applicationId = "io.github.ccch1mneyyy.dsh_app"
-        if (sideBuild) applicationIdSuffix = sideSuffix
-        manifestPlaceholders["appLabel"] = if (sideBuild) "DSH Go 测试" else "DSH Go"
+        applicationIdSuffix = packageSuffix
+        manifestPlaceholders["appLabel"] = if (sideBuild) "DSH Go 测试版" else "DSH Go"
         // java.nio.file (symlinks while unpacking the rootfs) needs API 26.
         minSdk = 26
         // Target 28 like Termux, so the API 29+ exec restriction on app-private
@@ -163,6 +162,7 @@ android {
             if (hasWholeReleaseKey) signingConfig = signingConfigs.getByName("release")
         }
         release {
+            check(!sideBuild || hasWholeReleaseKey) { "Preview release requires a complete key-preview.properties" }
             // Use the release key when configured; local builds without key.properties fall back to debug.
             signingConfig = signingConfigs.getByName(if (keyProps.isEmpty) "debug" else "release")
             // Ours on top of Flutter's: phone control's privileged process and
@@ -212,14 +212,11 @@ dependencies {
     implementation("androidx.webkit:webkit:1.15.0") // Apache-2.0: web islands' force dark (webview_flutter's own version)
 }
 
-if (sideBuild) {
-    val sideShortcuts = tasks.register<SideShortcuts>("sideShortcuts") {
-        source.set(file("src/main/res/xml/shortcuts.xml"))
-        suffix.set(sideSuffix)
-        outputDir.set(layout.buildDirectory.dir("generated/side-res"))
-    }
-    // Generated resources sit above main's; only release builds may be side builds.
-    androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
-        variant.sources.res?.addGeneratedSourceDirectory(sideShortcuts, SideShortcuts::outputDir)
-    }
+val sideShortcuts = tasks.register<SideShortcuts>("sideShortcuts") {
+    source.set(file("src/main/res/xml/shortcuts.xml"))
+    suffix.set(packageSuffix)
+    outputDir.set(layout.buildDirectory.dir("generated/side-res"))
+}
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    variant.sources.res?.addGeneratedSourceDirectory(sideShortcuts, SideShortcuts::outputDir)
 }

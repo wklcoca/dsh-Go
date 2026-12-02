@@ -127,6 +127,7 @@ List<(double, String)> get chatTextScales => [
 ];
 
 class SettingsController extends Notifier<AppSettings> {
+  static const _previewBuild = bool.fromEnvironment('DSH_PREVIEW_BUILD');
   static const _apiKeyKey = 'deepseek_api_key';
   static const _themeKey = 'theme_mode';
   static const _autoStartKey = 'auto_start_local';
@@ -145,10 +146,10 @@ class SettingsController extends Notifier<AppSettings> {
   @override
   AppSettings build() {
     ref.listen(performanceDefaultsProvider.select((p) => p.autoStartLocal), (_, next) {
-      if (!state.autoStartLocalExplicit) state = state.copyWith(autoStartLocal: next);
+      if (!state.autoStartLocalExplicit) state = state.copyWith(autoStartLocal: !_previewBuild && next);
     });
     _loaded = _load();
-    return const AppSettings(autoStartLocalExplicit: false);
+    return const AppSettings(autoStartLocal: !_previewBuild, autoStartLocalExplicit: false);
   }
 
   Future<void> _load() async {
@@ -176,7 +177,8 @@ class SettingsController extends Notifier<AppSettings> {
         (m) => m.name == prefs.getString(_themeKey),
         orElse: () => ThemeMode.system,
       ),
-      autoStartLocal: prefs.getBool(_autoStartKey) ?? ref.read(performanceDefaultsProvider).autoStartLocal,
+      autoStartLocal:
+          prefs.getBool(_autoStartKey) ?? (!_previewBuild && ref.read(performanceDefaultsProvider).autoStartLocal),
       autoStartLocalExplicit: prefs.containsKey(_autoStartKey),
       autoApproveCommands: prefs.getBool(_autoApproveKey) ?? false,
       automaticDiagnostics: prefs.getBool(_automaticDiagnosticsKey) ?? false,

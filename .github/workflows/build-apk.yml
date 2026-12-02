@@ -1,0 +1,214 @@
+# Builds the signed **preview** dsh-go arm64 APK on a GitHub Actions x86_64 runner.
+#
+# Preview = a side-by-side build (`tooling/build-apk.sh --side`) with the
+# `.preview` package suffix (`io.github.ccch1mneyyy.dsh_app.preview`) and
+# `DSH_PREVIEW_BUILD=true`, signed with the preview keystore. It installs next
+# to the released app.
+#
+# The runtime bundle is built **from source** here (`runtime/build-runtime.sh
+# arm64-v8a`), not copied out of an official APK: reusing an official APK's
+# assets silently drops the engine patches that only exist in this tree. The
+# migrated `runtime/patches/list-subagent-models-clarity.diff` must be inside the
+# shipped bundle, so the last step unpacks the runtime archive from the built
+# APK and verifies the patched file's hash.
+#
+# Trigger: workflow_dispatch, on the `root-161-preview` branch only. The fork's
+# default branch carries this path so the workflow is registered; pass
+# `ref=root-161-preview` when dispatching by API.
+name: build-apk
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: "3.47.7"
+  GRADLE_VERSION: "9.3.1"
+  # runtime/tawcroot/source.json ndkVersion; libtawcroot.so is compiled with it.
+  TAWC_NDK_VERSION: "28.2.13676358"
+  PREVIEW_PACKAGE: "io.github.ccch1mneyyy.dsh_app.preview"
+  PREVIEW_CERT_SHA256: "0304b49500e3fa463286c8a0eb74cd1b57f42bc83911fc886d57be00fb6aaae5"
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Only build the root-161-preview branch
+        run: |
+          if [ "$GITHUB_REF_NAME" != "root-161-preview" ]; then
+            echo "::error::this workflow only builds root-161-preview (got '$GITHUB_REF_NAME')"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      # Downloaded runtime inputs are verified by hash on every run, so a stale
+      # cache is harmless; only the downloads live here, not the built runtime.
+      - name: Cache runtime downloads
+        uses: actions/cache@v4
+        with:
+          path: runtime/.cache
+          key: runtime-downloads-v1-${{ runner.os }}-${{ hashFiles('runtime/build-runtime.sh', 'runtime/locks/**') }}
+          restore-keys: |
+            runtime-downloads-v1-${{ runner.os }}-
+
+      # settings.gradle.kts reads local.properties at configuration time, before
+      # the Flutter tool would write it, so create it explicitly.
+      - name: Write local.properties
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' "$SDK" "$FLUTTER_ROOT" > app/android/local.properties
+          cat app/android/local.properties
+
+      # app/android/.gitignore ignores gradlew / gradle-wrapper.jar, but
+      # build-apk.sh stops the daemon through ./gradlew, so generate the wrapper.
+      - name: Generate Gradle wrapper
+        working-directory: app/android
+        run: gradle wrapper --gradle-version "$GRADLE_VERSION" --distribution-type all
+
+      - name: Install Android SDK bits + NDKs
+        timeout-minutes: 20
+        run: |
+          set -e
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null 2>&1 || true
+          "$SDKM" "platform-tools" "platforms;android-36" "platforms;android-35" "platforms;android-34" \
+                  "build-tools;36.0.0" "build-tools;35.0.0" >/dev/null
+          # Flutter's own NDK (Gradle/Flutter may need it).
+          FNDK=$(grep -rhoE 'ndkVersion[[:space:]]*[:=][[:space:]]*"[0-9][0-9.]+"' "$FLUTTER_ROOT/packages/flutter_tools/gradle" 2>/dev/null | grep -oE '[0-9][0-9.]+' | head -1)
+          echo "flutter ndkVersion = ${FNDK:-<none>}"
+          if [ -n "$FNDK" ] && [ ! -d "$SDK/ndk/$FNDK" ]; then "$SDKM" "ndk;$FNDK" || true; fi
+          # tawcroot's pinned NDK: build-apk.sh (release) compiles libtawcroot.so with ANDROID_NDK_HOME.
+          "$SDKM" "ndk;$TAWC_NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/$TAWC_NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: flutter pub get
+        working-directory: app
+        run: flutter pub get
+
+      # The committed l10n output can lag parts/; regenerate it from the runner's Flutter.
+      - name: Generate l10n from parts
+        run: python3 app/tool/l10n_merge.py
+
+      - name: Check preview startup defaults
+        working-directory: app
+        run: flutter test --no-pub --dart-define=DSH_PREVIEW_BUILD=true test/performance/performance_state_test.dart
+
+      - name: Check Android runtime ownership and recovery
+        working-directory: app/android
+        run: >-
+          ./gradlew :app:testArm64DebugUnitTest
+          --tests 'io.github.ccch1mneyyy.dsh_app.runtime.*Test'
+
+      # Build the bundled arm64 runtime from this checkout so every pinned patch
+      # (including list-subagent-models-clarity) is in the bundle. Explicit
+      # timeout: the download-heavy build is the long pole.
+      - name: Build arm64 runtime from source (pinned patches)
+        timeout-minutes: 60
+        run: runtime/build-runtime.sh arm64-v8a
+
+      - name: Check the runtime bundle
+        run: python3 -I tooling/check_runtime_bundle.py arm64
+
+      # Preview signing: only the DSH_PREVIEW_* secrets; never fall back to debug.
+      - name: Configure preview signing (fail if any secret missing)
+        env:
+          KEYSTORE_B64: ${{ secrets.DSH_PREVIEW_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.DSH_PREVIEW_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.DSH_PREVIEW_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DSH_PREVIEW_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          for v in KEYSTORE_B64 KS_PASS KEY_PASS KEY_ALIAS; do
+            if [ -z "${!v:-}" ]; then echo "::error::missing signing secret: $v"; exit 1; fi
+          done
+          umask 077
+          mkdir -p app/android/keys
+          printf '%s' "$KEYSTORE_B64" | base64 -d > app/android/keys/dsh-preview.jks
+          [ -s app/android/keys/dsh-preview.jks ] || { echo "::error::decoded keystore is empty"; exit 1; }
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          def properties_escape(value):
+              encoded = json.dumps(value, ensure_ascii=True)[1:-1]
+              if value.startswith(" "):
+                  encoded = "\\" + encoded
+              return encoded
+
+          entries = {
+              "storeFile": os.environ["GITHUB_WORKSPACE"] + "/app/android/keys/dsh-preview.jks",
+              "storePassword": os.environ["KS_PASS"],
+              "keyAlias": os.environ["KEY_ALIAS"],
+              "keyPassword": os.environ["KEY_PASS"],
+          }
+          path = Path("app/android/key-preview.properties")
+          path.write_text("".join(f"{key}={properties_escape(value)}\n" for key, value in entries.items()), encoding="ascii")
+          path.chmod(0o600)
+          PY
+          echo "using preview keystore"
+
+      - name: Build signed preview APK
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          chmod +x tooling/build-apk.sh
+          tooling/build-apk.sh --release -f arm64 --side --no-companion
+
+      # Verify package id, v1/v2/v3 signature, pinned preview cert, digest, and
+      # that the shipped runtime really carries the migrated patch.
+      - name: Verify preview APK (package, signature, digest, runtime patch)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          APK="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
+          [ -f "$APK" ] || { echo "::error::APK not found: $APK"; exit 1; }
+          mkdir -p dist
+          cp "$APK" dist/dsh-go-preview-arm64.apk
+          python3 .github/scripts/verify_preview_apk.py \
+            --apk dist/dsh-go-preview-arm64.apk \
+            --package "$PREVIEW_PACKAGE" \
+            --expect-version 1.6.1 \
+            --expect-cert-sha256 "$PREVIEW_CERT_SHA256" \
+            --out-dir dist
+
+      - name: Upload preview APK + SHA256SUMS + metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-go-preview-apk
+          path: |
+            dist/dsh-go-preview-arm64.apk
+            dist/SHA256SUMS
+            dist/metadata.txt
+            dist/apksigner.txt
+            dist/aapt-badging.txt
+          if-no-files-found: error
+          retention-days: 30

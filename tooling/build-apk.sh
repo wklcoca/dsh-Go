@@ -127,6 +127,8 @@ fi
 # The star prompt: on in every public release build. Handed to flutter as a file
 # ahead of the extra flags, so a DSH_STAR_PROMPT among them (inline, or in a later
 # file) still wins: flutter merges files in order, then inline defines over them.
+((side && want_beta)) && die "--side and --beta are separate channels"
+
 star_on=0
 ((star && !want_beta && !side)) && [[ $mode == release ]] && star_on=1
 
@@ -138,6 +140,7 @@ for f in "${flavors[@]}"; do
   ((beta)) && cmd+=("--dart-define-from-file=$beta_json")
   ((star_on)) && cmd+=("--dart-define-from-file=../tooling/star-prompt-on.json")
   cmd+=("${extra[@]}")
+  ((side)) && cmd+=(--dart-define=DSH_PREVIEW_BUILD=true)
   commands+=("$(printf '%q ' "${cmd[@]}")")
 done
 
@@ -149,7 +152,7 @@ if ((side)); then
 else
   unset DSH_SIDE_BUILD
 fi
-echo "dsh-go $name ($code, $when) · $mode · ${flavors[*]}$( ((beta)) && echo ' · beta channel')$( ((side)) && echo ' · side (dsh_app.test)')$( ((star_on)) && echo ' · star prompt')"
+echo "dsh-go $name ($code, $when) · $mode · ${flavors[*]}$( ((beta)) && echo ' · beta channel')$( ((side)) && echo ' · side (dsh_app.preview)')$( ((star_on)) && echo ' · star prompt')"
 if ((dry)); then
   for c in "${commands[@]}"; do echo "(cd app && ${c% })"; done
   ((keep_daemon)) || echo "(cd app/android && ./gradlew --stop)"

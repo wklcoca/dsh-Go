@@ -1,0 +1,54 @@
+# dsh-app: make `list_subagent_models` self-describing for models.
+# Provider ids are labelled apart from display names (no more "id — name"),
+# an empty `model` is treated as omitted, a disallowed model reports the allowed
+# ids, and the description spells out the call shapes. Behaviour-only; the
+# whitelist enforcement is unchanged. Applied by runtime/lib/rtbuild.py
+# patch-dsh; pinned per DSH version in pins.json.
+--- a/node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js
++++ b/node_modules/@deepseek-ai/dsh-tool-subagent/lib/index.js
+@@ -188,20 +188,22 @@
+ 	if (request.model !== void 0 && request.provider === void 0) throw new Error("`model` requires `provider`");
+ 	if (request.provider === void 0) {
+ 		const providers = llm.listProviders().filter((provider) => policy.routes.some((route) => route.provider === provider.id));
+-		return providers.length === 0 ? "(no LLM providers)" : providers.map((provider) => `${provider.id} — ${provider.name}`).join("\n");
++		return providers.length === 0 ? "(no LLM providers)" : providers.map((provider) => `${provider.id} (provider name: ${provider.name})`).join("\n");
+ 	}
+ 	if (request.provider.length === 0) throw new Error("`provider` must be non-empty");
+ 	const allowedRoutes = policy.routes.filter((route) => route.provider === request.provider);
+ 	const [firstRoute] = allowedRoutes;
+ 	if (firstRoute === void 0) throw new Error(`LLM provider "${request.provider}" is not allowed for this Session`);
+ 	const provider = registeredProvider(llm, policy, request.provider);
+-	if (request.model === void 0) {
++	if (request.model === void 0 || request.model.length === 0) {
+ 		const models = selectionEnabled ? (await llm.listModels(provider.id)).filter((model) => allowedRoutes.some((route) => route.model === model.id)) : [await llm.resolveModelInfo(provider.id, firstRoute.model, signal)];
+ 		signal.throwIfAborted();
+ 		return models.length === 0 ? `(no advertised models for ${provider.id})` : models.map((model) => modelLine(provider.id, model)).join("\n");
+ 	}
+-	if (request.model.length === 0) throw new Error("`model` must be non-empty");
+-	if (!allowedRoutes.some((route) => route.model === request.model)) throw new Error(`child LLM route "${provider.id}/${request.model}" is not allowed for this Session`);
++	if (!allowedRoutes.some((route) => route.model === request.model)) {
++		const allowedIds = [...new Set(allowedRoutes.map((route) => route.model))].join(", ");
++		throw new Error(`child LLM route "${provider.id}/${request.model}" is not allowed for this Session; allowed models: ${allowedIds}`);
++	}
+ 	const model = await llm.resolveModelInfo(provider.id, request.model, signal);
+ 	const efforts = model.reasoning?.efforts.map((effort) => `${effort.id}${model.reasoning?.defaultEffort === effort.id ? " (default)" : ""} — ${effort.name}` + (effort.description === void 0 ? "" : `: ${effort.description}`)).join("\n") || "(no advertised reasoning efforts)";
+ 	return `${modelLine(provider.id, model)}\nReasoning efforts:\n${efforts}`;
+@@ -214,15 +216,15 @@
+ function registerListSubagentModels(ctx, policyHandle) {
+ 	ctx.tools.register(defineTool({
+ 		name: "list_subagent_models",
+-		description: "Inspect subagent models without changing the current Agent. No arguments: providers; `provider`: allowed models; `provider` + `model`: that model and its reasoning efforts. Inspect options here before selecting a child provider and model; use returned ids for delegation.",
++		description: "Inspect the LLM routes this Session may use for subagents. Call with no arguments to list provider ids; each line is `providerId (provider name: …)` — use the id, never the name. Pass only `provider`, with no `model` (do not pass an empty string), to list that provider's allowed model ids as `providerId/modelId — name`. Pass `provider` and `model` for one model's reasoning efforts. Only the models listed here are allowed for delegation; use the exact returned ids.",
+ 		parameters: {
+ 			provider: {
+ 				type: "string",
+-				description: "Registered LLM provider id."
++				description: "LLM provider id, exactly as shown before \"(provider name: …)\" in the no-argument list."
+ 			},
+ 			model: {
+ 				type: "string",
+-				description: "Exact model id; requires provider."
++				description: "Exact model id (requires provider). Omit to list the provider's allowed models; an empty string is treated as omitted."
+ 			}
+ 		},
+ 		output: {

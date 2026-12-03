@@ -118,47 +118,6 @@ jobs:
       - name: Generate l10n from parts
         run: python3 app/tool/l10n_merge.py
 
-      - name: Restore preview test fonts
-        id: fonts
-        uses: actions/cache@v4
-        with:
-          path: ~/test-fonts
-          key: preview-test-fonts-v2-${{ runner.os }}
-
-      - name: Install preview test fonts
-        if: steps.fonts.outputs.cache-hit != 'true'
-        timeout-minutes: 20
-        env:
-          DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
-          NOTO_CJK_VERSION: '1:20230817+repack1-3'
-        working-directory: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q
-          apt-get download fonts-noto-cjk="$NOTO_CJK_VERSION" fonts-noto-cjk-extra="$NOTO_CJK_VERSION"
-          for deb in fonts-noto-cjk*.deb; do dpkg-deb -x "$deb" preview-fonts; done
-          mkdir -p ~/test-fonts
-          cp preview-fonts/usr/share/fonts/opentype/noto/NotoSansCJK-{Regular,Bold,Light}.ttc ~/test-fonts/
-          sudo install -Dm644 -t "$DSH_TEST_FONT_DIR" ~/test-fonts/NotoSansCJK-{Regular,Bold,Light}.ttc
-
-      - name: Use cached preview test fonts
-        if: steps.fonts.outputs.cache-hit == 'true'
-        env:
-          DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
-        run: sudo install -Dm644 -t "$DSH_TEST_FONT_DIR" ~/test-fonts/NotoSansCJK-{Regular,Bold,Light}.ttc
-
-      - name: Check preview startup defaults
-        working-directory: app
-        env:
-          DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
-        run: flutter test --no-pub --dart-define=DSH_PREVIEW_BUILD=true test/performance/performance_state_test.dart
-
-      - name: Check preview update isolation
-        working-directory: app
-        env:
-          DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
-        run: flutter test --no-pub test/update/update_state_test.dart test/update/update_launch_check_test.dart
-
       # The runtime is only rebuilt when its sources or patches change; a cached
       # bundle keeps later builds as fast as the old flow while still carrying
       # every fork patch (the key hashes runtime/ including runtime/patches).

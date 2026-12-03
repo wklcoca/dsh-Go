@@ -105,10 +105,13 @@ def check_signature(apksigner, apk, expected_cert):
     if "android debug" in dn_text.lower():
         die("APK is debug-signed; refusing to publish: " + dn_text)
 
-    digest = re.search(r"Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+)", text)
+    digest = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F:]+)", text)
     if not digest:
-        die("apksigner did not report a signer certificate SHA-256 digest")
-    signer = digest.group(1).lower()
+        die("apksigner did not report a signer certificate SHA-256 digest:\n" + text.strip())
+    # Older and newer apksigner builds print the fingerprint with or without ':' separators.
+    signer = re.sub(r"[^0-9a-fA-F]", "", digest.group(1)).lower()
+    if len(signer) != 64:
+        die("apksigner reported an unexpected SHA-256 fingerprint: " + digest.group(1))
     if expected_cert and signer != expected_cert.strip().lower():
         die("signer certificate SHA-256 %s != expected %s" % (signer, expected_cert))
     return {"schemes": schemes, "dn": dn_text, "certSha256": signer,

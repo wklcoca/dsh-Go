@@ -13,6 +13,14 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "build-runtime.sh"
 
+# Mirror roots from build-runtime.sh TERMUX_REPO_FALLBACKS, in fetch order. The primary Termux
+# pool drops superseded debs, so a pinned-termux input 404s on the primary and is served from
+# these hash-checked archives before the optional runtime input store.
+TERMUX_FALLBACK_ROOTS = (
+    "https://termux.librehat.com/apt/termux-main",
+    "https://mirror.nyist.edu.cn/termux/apt/termux-main",
+)
+
 
 class RuntimeFetchTest(unittest.TestCase):
     def setUp(self):
@@ -348,9 +356,12 @@ os.replace(sys.argv[1], sys.argv[2])
             for arch in ("aarch64", "x86_64"):
                 with self.subTest(pkg=pkg, arch=arch):
                     name = f"{pkg}_{version}_{arch}.deb"
-                    primary = f"https://packages.termux.dev/apt/termux-main/pool/main/{pool}/{pkg}/{name}"
+                    path = f"pool/main/{pool}/{pkg}/{name}"
+                    primary = f"https://packages.termux.dev/apt/termux-main/{path}"
+                    backups = [f"{root}/{path}" for root in TERMUX_FALLBACK_ROOTS]
                     cas = f"{self.store}/sha256-{self.sha}"
                     self.routes = {primary: [22, "404"], cas: [0, self.payload]}
+                    self.routes.update({backup: [22, "404"] for backup in backups})
                     before = len(self.calls())
                     entry = ('PIN["$TEST_NAME"]="$EXPECTED"\n'
                              f'value="$(termux_deb {pkg} {version} {arch})"\nprintf "%s" "$value"')
@@ -358,7 +369,7 @@ os.replace(sys.argv[1], sys.argv[2])
                                                        RUNTIME_INPUT_STORE_URL=self.store))
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(Path(result.stdout).read_text(), self.payload)
-                    self.assertEqual(self.calls()[before:], [primary, cas])
+                    self.assertEqual(self.calls()[before:], [primary, *backups, cas])
 
     def test_unknown_overrides_still_resolve_original_metadata(self):
         mirror = "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release"

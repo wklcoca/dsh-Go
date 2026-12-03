@@ -65,6 +65,15 @@ UBUNTU_MIRROR="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/r
 NODE_MIRROR="https://npmmirror.com/mirrors/node"
 NPM_REGISTRY="https://registry.npmmirror.com"
 TERMUX_REPO="https://packages.termux.dev/apt/termux-main"
+# Termux's rolling pool deletes superseded debs, so a pinned version can 404 on the primary
+# (proot 5.1.107.102 is already gone). These archives still carry the pinned-version files; every
+# download is re-checked against the sha256 pin below, so a wrong or hostile mirror fails the build.
+# librehat is US-hosted (fast from the US CI runner) and keeps the aarch64 pool; nyist keeps full
+# version history for both aarch64 and x86_64.
+TERMUX_REPO_FALLBACKS=(
+  "https://termux.librehat.com/apt/termux-main"
+  "https://mirror.nyist.edu.cn/termux/apt/termux-main"
+)
 UBUNTU_ARCHIVE_AMD64="https://mirrors.tuna.tsinghua.edu.cn/ubuntu"        # InRelease verified with gpgv
 UBUNTU_ARCHIVE_ARM64="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports"
 UBUNTU_DEB_FALLBACK="https://launchpad.net/ubuntu/+archive/primary/+files"
@@ -118,7 +127,7 @@ fetch() {
   if [[ -n "$want" && -n "$RUNTIME_INPUT_STORE_URL" ]]; then
     retained="${RUNTIME_INPUT_STORE_URL%/}/sha256-$want"
   fi
-  for candidate in "$url" "${4:-}" "$retained"; do
+  for candidate in "$url" "${@:4}" "$retained"; do
     [[ -n "$candidate" ]] || continue
     log "download $candidate"
     if curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -sS -o "$dest.part" "$candidate"; then
@@ -189,7 +198,11 @@ termux_deb() {  # $1 = package, $2 = version, $3 = termux arch; echoes path
     [[ -n "$rec" ]] || die "Termux index no longer has $pkg $ver for $arch (bump the pin in build-runtime.sh)"
     file="$(sed -n 's/^Filename: //p' <<<"$rec")"; pin="$(sed -n 's/^SHA256: //p' <<<"$rec")"
   fi
-  fetch "$TERMUX_REPO/$file" "$dest" "$pin"
+  # Pinned versions can vanish from the primary pool (404); try hash-checked mirror archives.
+  local m
+  local -a fallbacks=()
+  for m in "${TERMUX_REPO_FALLBACKS[@]}"; do fallbacks+=("$m/$file"); done
+  fetch "$TERMUX_REPO/$file" "$dest" "$pin" "${fallbacks[@]}"
   printf '%s' "$dest"
 }
 

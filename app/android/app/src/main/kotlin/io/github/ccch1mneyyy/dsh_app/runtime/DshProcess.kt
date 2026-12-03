@@ -81,6 +81,10 @@ class DshProcess(
     private val rootDirty get() = File(context.filesDir, "runtime/.root-dirty")
     private val nativeProot get() = File(context.applicationInfo.nativeLibraryDir, "libproot.so")
 
+    // Single-instance guard and the root engine's process group, both released on stop/exit.
+    @Volatile private var instanceLock: EngineInstanceLock? = null
+    @Volatile private var enginePgid: Int = 0
+
     val launchDiagnostics = LaunchDiagnostics()
     val executionMode: String? get() = launchDiagnostics.currentMode(process?.isAlive == true)
 
@@ -93,6 +97,21 @@ class DshProcess(
      */
     fun start(guestEnv: Map<String, String>, binds: List<String> = emptyList(), safe: Boolean = false, phone: Boolean = false, directEngine: Boolean = false, directFailed: Boolean = false, searchOverlay: Boolean = false, authOverlay: Boolean = false, speechOverlay: Boolean = false, tawcEngine: Boolean = false, tawcFailed: Boolean = false, rootEnabled: Boolean = false, onLaunchMethod: ((Boolean) -> Unit)? = null) {
         check(process == null) { "already started" }
+        // One engine per runtime. Take the lock before any cleanup, so a second launch never sweeps
+        // away the engine a first launch is already running.
+        val lock = EngineInstanceLock(File(context.filesDir, "runtime/.engine.lock"))
+        when (val locked = lock.acquire()) {
+            is EngineInstanceLock.Result.Busy -> {
+                val owner = locked.owner
+                val alive = owner != null && EngineLockFile.alive(owner.pid)
+                throw IllegalStateException(
+                    if (alive) "another DSH engine is already running for this runtime (pid ${owner!!.pid}); stop it first"
+                    else "another DSH launch still holds the runtime lock; retry when it finishes")
+            }
+            EngineInstanceLock.Result.Acquired -> Unit
+        }
+        instanceLock = lock
+        listener.onLog("[dsh-app] engine lock acquired", "system")
         // Root mode (real uid 0 through su) is mutually exclusive with tawcroot and Direct:
         // while it is active the launch always goes through su, never a tawcroot/direct path.
         rootMode = rootEnabled && !safe && RootMode.available() && RootMode.granted()
@@ -109,7 +128,13 @@ class DshProcess(
         if (rootMode) selection = DirectLaunch.Selection(false, null)
         // Only PRoot's fake hard links stand in the way: tidy them once no runtime process is left.
         val tidy = selection.fallbackReason == DirectLaunch.INCOMPATIBLE
-        val cleanup = reapStrays(allowObservationGap = true)
+        // Bounded cleanup: one retry inside this launch only. The UI retrying the whole launch is
+        // fine; never loop here waiting for a process that will not die.
+        var cleanup = reapStrays(allowObservationGap = true)
+        if (cleanup.ownedRemaining) {
+            listener.onLog("[dsh-app] runtime cleanup left owned processes; retrying once", "system")
+            cleanup = reapStrays(allowObservationGap = true)
+        }
         if (tidy && cleanup.complete) selection = tidyLinks(binds)
         tawc = tawcReady && selection.direct
         direct = selection.direct && !tawcReady
@@ -120,7 +145,7 @@ class DshProcess(
             else -> null
         }
         launchDiagnostics.selected(if (tawc) "tawcroot" else if (direct) "direct" else "proot", directFallbackReason)
-        check(!cleanup.ownedRemaining) { "runtime cleanup incomplete; stop the engine and retry" }
+        check(!cleanup.ownedRemaining) { "runtime cleanup still incomplete after one retry; stop the engine and retry" }
         if (!cleanup.complete) listener.onLog("[dsh-app] starting with incomplete process observation; no captured runtime identities remain", "system")
         val pidFile = File(rootfs, "tmp/dsh-web.pid")
         pidFile.delete() // also removes a stale/dangling symlink; never reuse a previous run's PID
@@ -255,13 +280,16 @@ class DshProcess(
         listener.onLog("[dsh-app] launching ${if (rootMode) "proot via su (env hidden)" else builder.command().joinToString(" ") { redact(it) }}", "system")
         // stop() came in while this was being prepared: don't launch at all.
         if (stopping) {
+            releaseInstanceLock()
             listener.onExit(this, 0, true)
             return
         }
         onLaunchMethod?.invoke(direct)
+        // AtomicFile writes a sibling `.new`, fsyncs it and renames it over `.root-dirty`, so an
+        // interrupted write can never leave a zero-byte marker behind (P0 #2).
         val launch = if (rootMode) android.util.AtomicFile(rootDirty) else null
         if (launch != null) {
-            check(!rootDirty.exists()) { "root runtime cleanup marker is already present" }
+            check(!rootDirty.exists()) { "another root engine is already running for this runtime; stop it and retry" }
             val executable = nativeProot.canonicalPath
             val output = launch.startWrite()
             try {
@@ -274,11 +302,25 @@ class DshProcess(
             }
             check(rootDirty.readText() == executable) { "could not persist root runtime cleanup marker" }
         }
-        val p = builder.start()
+        // Root mode: kill any orphaned PRoot process groups for this rootfs before adding another.
+        if (rootMode && !RootMode.stopProotGroups(rootfs)) {
+            releaseInstanceLock()
+            throw IllegalStateException(
+                "root runtime cleanup incomplete; a leftover PRoot is still running. " +
+                    "Run: su -c 'pkill -9 -f libproot'")
+        }
+        val p = try {
+            builder.start()
+        } catch (error: Throwable) {
+            releaseInstanceLock()
+            throw error
+        }
         process = p
         launchDiagnostics.spawned()
         val out = pump(p.inputStream.bufferedReader(), "stdout")
         val err = pump(p.errorStream.bufferedReader(), "stderr")
+        // Record the process group after starting the pumps so a chatty startup cannot block on a full pipe.
+        if (rootMode) recordRootGroup(p) else instanceLock?.record(p.pid(), 0)
         waiter = thread(name = "dsh-wait", isDaemon = true) {
             val code = try { p.waitFor() } catch (_: InterruptedException) { -1 }
             startupSignal.countDown()
@@ -296,7 +338,11 @@ class DshProcess(
             stopThread?.join()
             // An unexpected parent exit can leave tracees behind too. Keep the
             // controller's ownership until this UID sweep has finished.
-            if (stopThread == null) killStrays()
+            if (stopThread == null) {
+                killStrays()
+                reapRootGroup()
+                releaseInstanceLock()
+            }
             listener.onExit(this, code, expectedExit)
         }
         // The port deadline starts only after a token. A stuck loader/Node can emit nothing.
@@ -393,7 +439,11 @@ class DshProcess(
         startupSignal.countDown()
         if (expected) expectedExit = true
         if (stopper != null) return
-        val p = process ?: return
+        val p = process ?: run {
+            // A launch that failed before spawning still holds the instance lock.
+            releaseInstanceLock()
+            return
+        }
         stopper = thread(name = "dsh-stop", isDaemon = true) {
             try {
                 if (rootMode) {
@@ -416,13 +466,45 @@ class DshProcess(
                     // return until they exit. The waiter still retains this owner.
                     if (rootMode) {
                         if (waitExit(p, 2000)) killStrays()
+                        // Kill the recorded process group so detached node/relay.cjs die too.
+                        reapRootGroup()
                     } else {
                         killStrays()
                         p.waitFor()
                     }
+                    releaseInstanceLock()
                 }
             }
         }
+    }
+
+    /** Kill the recorded root engine group (or sweep this rootfs's PRoot groups) on exit. */
+    private fun reapRootGroup() {
+        if (!rootMode) return
+        val group = enginePgid
+        enginePgid = 0
+        if (group > 0 && RootMode.killGroup(group)) return
+        RootMode.stopProotGroups(rootfs)
+    }
+
+    /** Record the spawned root engine's process group so exit and the lock file can reap it. */
+    private fun recordRootGroup(p: Process) {
+        var group = 0
+        val deadline = System.nanoTime() + 2_000_000_000L
+        while (group <= 0 && System.nanoTime() < deadline) {
+            group = RootMode.prootGroup(rootfs) ?: 0
+            if (group <= 0) Thread.sleep(150)
+        }
+        enginePgid = group
+        instanceLock?.record(p.pid(), group)
+        if (group > 0) listener.onLog("[dsh-app] root runtime process group $group recorded (pid ${p.pid()})", "system")
+    }
+
+    @Synchronized private fun releaseInstanceLock() {
+        val held = instanceLock ?: return
+        held.release()
+        instanceLock = null
+        listener.onLog("[dsh-app] engine lock released", "system")
     }
 
     private fun waitExit(p: Process, millis: Long): Boolean {
@@ -530,19 +612,74 @@ class DshProcess(
         reapStraysLocked(allowObservationGap)
     }
 
-    /** Recover a previous root launch before the controller writes guest configuration. */
-    internal fun recoverRootLaunch(): Boolean = synchronized(cleanupState) { recoverRootLaunchLocked() }
+    /** Recover a previous root launch before the controller writes guest configuration.
+     * One retry only: a repeated hard failure stops with a clear error rather than looping here. */
+    internal fun recoverRootLaunch(): Boolean = synchronized(cleanupState) {
+        if (recoverRootLaunchLocked()) {
+            true
+        } else {
+            listener.onLog("[dsh-app] root runtime cleanup failed; retrying once", "system")
+            recoverRootLaunchLocked()
+        }
+    }
 
     private fun recoverRootLaunchLocked(): Boolean {
-        if (Files.notExists(rootDirty.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return true
-        val verified = runCatching {
-            if (!Files.isRegularFile(rootDirty.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return@runCatching false
-            val recorded = RootMode.recoveryExecutable(rootDirty.readText(), nativeProot.canonicalPath, context.packageName)
-            recorded != null && RootMode.stopProot(rootfs, recorded) && RootMode.reclaim(rootfs) &&
+        val path = rootDirty.toPath()
+        if (Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return true
+        if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            return refuseMarker("root runtime marker is not a regular file")
+        }
+        val content = runCatching { rootDirty.readText() }.getOrElse {
+            return refuseMarker("root runtime marker cannot be read (${it.javaClass.simpleName})")
+        }
+        return when (val marker = RootMode.markerContent(content, nativeProot.canonicalPath, context.packageName)) {
+            RootMarker.Absent -> true
+            RootMarker.Blank -> {
+                // An interrupted write left an empty marker: there is no identity to clean, so drop
+                // it and continue. Treating it as "still running" was the permanent deadlock.
+                listener.onLog("[dsh-app] root runtime marker was empty; an interrupted write left no residue, removing it", "system")
+                if (!rootDirty.delete() && rootDirty.exists()) refuseMarker("root runtime marker could not be removed") else true
+            }
+            is RootMarker.Recoverable -> recoverRecordedProot(marker.executable)
+            RootMarker.Corrupt -> recoverCorruptMarker()
+        }
+    }
+
+    /** The marker named a usable executable: stop its PRoot, give the guest trees back, drop the marker. */
+    private fun recoverRecordedProot(executable: String): Boolean {
+        val cleaned = runCatching {
+            RootMode.stopProot(rootfs, executable) && RootMode.reclaim(rootfs) &&
                 RootMode.reclaimEngine(rootfs) && rootDirty.delete()
         }.getOrDefault(false)
-        if (!verified) listener.onLog("[dsh-app] root runtime cleanup incomplete; restore root permission and retry", "system")
-        return verified
+        return if (cleaned) true else refuseMarker("root runtime cleanup incomplete")
+    }
+
+    /**
+     * The marker names no executable we can use, but it may still point at a live PRoot (an older
+     * install path, or a truncated write). Sweep this rootfs's PRoot process groups first; only when
+     * that sweep confirms nothing is left do we drop the marker and continue. If a process cannot be
+     * seen or killed, refuse and print the marker path plus a command the user can run.
+     */
+    private fun recoverCorruptMarker(): Boolean {
+        listener.onLog("[dsh-app] root runtime marker content is unreadable; sweeping this runtime's PRoot process groups", "system")
+        if (!RootMode.available()) return refuseMarker("root runtime marker is unreadable and su is unavailable")
+        if (!RootMode.stopProotGroups(rootfs)) {
+            return refuseMarker("root runtime marker is unreadable and a PRoot process could not be cleared")
+        }
+        val reclaimed = runCatching { RootMode.reclaim(rootfs) && RootMode.reclaimEngine(rootfs) }.getOrDefault(false)
+        if (!reclaimed) return refuseMarker("root runtime marker is unreadable and rootfs ownership could not be reclaimed")
+        if (!rootDirty.delete() && rootDirty.exists()) return refuseMarker("root runtime marker could not be removed")
+        return true
+    }
+
+    /** Log the diagnostic the user actually needs: the marker's path and how to clear a stuck PRoot. */
+    private fun refuseMarker(reason: String): Boolean {
+        listener.onLog(
+            "[dsh-app] $reason; marker: ${rootDirty.absolutePath}. Clear it manually with: " +
+                "su -c 'pkill -9 -f libproot' && rm -f '${rootDirty.absolutePath}'",
+            "system",
+        )
+        return false
     }
 
     private fun reapStraysLocked(allowObservationGap: Boolean): CleanupResult {
@@ -578,6 +715,68 @@ class DshProcess(
         }
     }
 
+    /**
+     * Pick the loopback port. A root launch whose own PRoot holds 3080 stops that group and reuses
+     * 3080. Any other holder is logged by name before moving to the next free port — the shift is
+     * explicit, not silent, and an unrelated program never blocks startup.
+     */
+    private fun pickPort(): Int {
+        if (portFree(DEFAULT_PORT)) return DEFAULT_PORT
+        var reclaimed = false
+        if (rootMode && RootMode.prootGroup(rootfs) != null) {
+            listener.onLog("[dsh-app] port $DEFAULT_PORT is held by this runtime's PRoot; stopping its process group", "system")
+            reclaimed = RootMode.stopProotGroups(rootfs) && waitPortFree(DEFAULT_PORT, 3_000)
+        }
+        return when (portAction(initialFree = false, reclaimedOwnProot = reclaimed)) {
+            PortAction.BIND, PortAction.RECLAIM -> DEFAULT_PORT
+            PortAction.FALLBACK -> {
+                val holder = portHolder(DEFAULT_PORT)
+                val next = (DEFAULT_PORT + 1..DEFAULT_PORT + 20).firstOrNull { portFree(it) }
+                    ?: throw IllegalStateException("ports $DEFAULT_PORT-${DEFAULT_PORT + 20} are all in use; close one and retry")
+                listener.onLog("[dsh-app] port $DEFAULT_PORT is in use by $holder; using $next instead", "system")
+                next
+            }
+        }
+    }
+
+    private fun portFree(port: Int): Boolean = try {
+        ServerSocket(port, 1, InetAddress.getByName("127.0.0.1")).close()
+        true
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun waitPortFree(port: Int, millis: Long): Boolean {
+        val deadline = System.nanoTime() + millis * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (portFree(port)) return true
+            Thread.sleep(100)
+        }
+        return portFree(port)
+    }
+
+    /** Best-effort description of who listens on [port], from /proc/net/tcp{,6}. */
+    private fun portHolder(port: Int): String {
+        val portHex = String.format("%04X", port)
+        var uid: Int? = null
+        for (name in listOf("/proc/net/tcp", "/proc/net/tcp6")) {
+            val text = runCatching { File(name).readText() }.getOrNull() ?: continue
+            for (line in text.lineSequence().drop(1)) {
+                val fields = line.trim().split(Regex("\\s+"))
+                if (fields.size < 8) continue
+                if (!fields[1].endsWith(":$portHex") || fields[3] != "0A") continue
+                uid = fields[7].toIntOrNull()
+                break
+            }
+            if (uid != null) break
+        }
+        return when (uid) {
+            null -> "another program (owner unknown)"
+            AndroidProcess.myUid() -> "this app"
+            else -> "another program (uid $uid)"
+        }
+    }
+
     private fun redact(arg: String): String {
         val eq = arg.indexOf('=')
         if (eq <= 0) return arg
@@ -598,17 +797,6 @@ class DshProcess(
             Socket().use { it.connect(InetSocketAddress("127.0.0.1", port), 500); true }
         } catch (_: Exception) {
             false
-        }
-
-        fun pickPort(): Int {
-            for (candidate in DEFAULT_PORT..DEFAULT_PORT + 20) {
-                try {
-                    ServerSocket(candidate, 1, InetAddress.getByName("127.0.0.1")).close()
-                    return candidate
-                } catch (_: Exception) {
-                }
-            }
-            return ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
         }
     }
 }

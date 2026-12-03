@@ -606,7 +606,8 @@ class RuntimeController private constructor(private val app: Context) : DshProce
             var siwcStore: SiwcStoreBridge? = null
             try {
                 check(DshProcess(app, manifest, installer.rootfs, this).recoverRootLaunch()) {
-                    "root runtime cleanup incomplete; restore root permission and retry"
+                    "root runtime cleanup incomplete; a leftover PRoot could not be cleared. " +
+                        "See the log for the marker path and the manual command to run."
                 }
                 try {
                     installer.cleanupCommittedUpgrade()

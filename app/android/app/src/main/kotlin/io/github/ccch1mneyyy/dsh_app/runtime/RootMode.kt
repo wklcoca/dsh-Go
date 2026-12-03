@@ -1,6 +1,7 @@
 package io.github.ccch1mneyyy.dsh_app.runtime
 
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
  * EXPERIMENTAL "real root" launch mode.
@@ -165,4 +166,171 @@ object RootMode {
         }
         return "$checks; $reclaimParents; $reclaimPayload"
     }
+
+    /** How the `.root-dirty` marker's content maps to recovery, without touching the filesystem. */
+    internal fun markerContent(content: String?, currentExecutable: String, packageName: String): RootMarker {
+        if (content == null) return RootMarker.Absent
+        // An interrupted write leaves an empty marker: there is no identity to clean, so treat it
+        // as "no residue" instead of a permanent refusal (the P0 deadlock).
+        if (content.isBlank()) return RootMarker.Blank
+        val executable = recoveryExecutable(content, currentExecutable, packageName) ?: return RootMarker.Corrupt
+        return RootMarker.Recoverable(executable)
+    }
+
+    /** Process group id (field 5) from `/proc/PID/stat`; the comm can contain spaces and parentheses. */
+    internal fun processGroup(stat: String): Int? {
+        val fields = stat.substringAfterLast(") ", "").trim().split(Regex(" +"))
+        return fields.getOrNull(2)?.toIntOrNull()
+    }
+
+    /** This app's own process group. A group kill must never target it. */
+    internal fun appProcessGroup(): Int = runCatching {
+        processGroup(File("/proc/${android.os.Process.myPid()}/stat").readText())
+    }.getOrNull() ?: 0
+
+    /**
+     * Kill this rootfs's PRoot process groups through su before a new launch.
+     *
+     * Matches any executable named `libproot.so` whose guest command names this rootfs, so an
+     * orphan left by an older install path is caught too. The whole group is killed (node and
+     * relay.cjs are children of PRoot). Returns true only when a re-scan shows no owned process
+     * and no ambiguity; a group equal to the app's own is never signalled.
+     */
+    fun stopProotGroups(rootfs: File): Boolean =
+        runSu(stopProotGroupsCommand(rootfs.canonicalPath, appProcessGroup()), 15)
+
+    internal fun stopProotGroupsCommand(root: String, appGroup: Int = 0, procRoot: String = "/proc"): String = """
+        [ "${'$'}(id -u)" = 0 ] || exit 1
+        proc_root=${quote(procRoot)}
+        expected=${quote("--rootfs=$root")}
+        app_group=$appGroup
+        [ -r "${'$'}proc_root/1/stat" ] && [ -r "${'$'}proc_root" ] && [ -x "${'$'}proc_root" ] || exit 1
+        ${ownedProotFunction()}
+        group_of() {
+            IFS= read -r stat < "${'$'}1/stat" || return 1
+            set -- ${'$'}{stat##*) }
+            [ "${'$'}#" -ge 3 ] || return 1
+            printf '%s' "${'$'}{3}"
+        }
+        groups=''
+        uncertain=0
+        for proc in "${'$'}proc_root"/[0-9]*; do
+            owned "${'$'}proc"
+            case "${'$'}?" in 1) continue ;; 2) uncertain=1; continue ;; esac
+            group=${'$'}(group_of "${'$'}proc") || { uncertain=1; continue; }
+            [ "${'$'}app_group" -gt 0 ] && [ "${'$'}group" = "${'$'}app_group" ] && { uncertain=1; continue; }
+            case " ${'$'}groups " in *" ${'$'}group "*) ;; *) groups="${'$'}groups ${'$'}group" ;; esac
+        done
+        for group in ${'$'}groups; do
+            kill -9 "-${'$'}group" 2>/dev/null || uncertain=1
+        done
+        [ -z "${'$'}groups" ] || sleep 1
+        for proc in "${'$'}proc_root"/[0-9]*; do
+            owned "${'$'}proc"
+            case "${'$'}?" in 1) continue ;; 2) exit 1 ;; esac
+            exit 1
+        done
+        [ "${'$'}uncertain" = 1 ] && exit 1
+        exit 0
+    """.trimIndent()
+
+    /** The process group of this rootfs's live PRoot, or null (none, unknown, or shared with the app). */
+    fun prootGroup(rootfs: File): Int? {
+        val app = appProcessGroup()
+        val text = runSuCapture(prootGroupCommand(rootfs.canonicalPath, app)) ?: return null
+        val group = text.trim().toIntOrNull() ?: return null
+        return group.takeIf { it > 0 && it != app }
+    }
+
+    internal fun prootGroupCommand(root: String, appGroup: Int = 0, procRoot: String = "/proc"): String = """
+        [ "${'$'}(id -u)" = 0 ] || exit 1
+        proc_root=${quote(procRoot)}
+        expected=${quote("--rootfs=$root")}
+        app_group=$appGroup
+        [ -r "${'$'}proc_root/1/stat" ] && [ -r "${'$'}proc_root" ] && [ -x "${'$'}proc_root" ] || exit 1
+        ${ownedProotFunction()}
+        for proc in "${'$'}proc_root"/[0-9]*; do
+            owned "${'$'}proc"
+            case "${'$'}?" in 1) continue ;; 2) exit 1 ;; esac
+            IFS= read -r stat < "${'$'}proc/stat" || exit 1
+            set -- ${'$'}{stat##*) }
+            [ "${'$'}#" -ge 3 ] || exit 1
+            group=${'$'}{3}
+            [ "${'$'}app_group" -gt 0 ] && [ "${'$'}group" = "${'$'}app_group" ] && exit 1
+            printf '%s' "${'$'}group"
+            exit 0
+        done
+        exit 0
+    """.trimIndent()
+
+    /** Kill one process group through su. Never signals the app's own group. */
+    fun killGroup(pgid: Int): Boolean {
+        if (pgid <= 0 || pgid == appProcessGroup()) return false
+        return runSu("kill -9 -$pgid 2>/dev/null", 10)
+    }
+
+    /** The `owned()` predicate shared by the group sweep and the group lookup. */
+    private fun ownedProotFunction(): String = """
+        owned() {
+            target=${'$'}(readlink "${'$'}1/exe") || {
+                IFS= read -r comm < "${'$'}1/comm" || return 1
+                [ "${'$'}comm" = libproot.so ] && return 2
+                return 1
+            }
+            case "${'$'}target" in *" (deleted)") target=${'$'}{target% (deleted)} ;; esac
+            [ "${'$'}{target##*/}" = libproot.so ] || return 1
+            selected_root=''
+            reached_guest=0
+            while IFS= read -r -d '' arg; do
+                if [ "${'$'}arg" = /usr/bin/env ]; then reached_guest=1; break; fi
+                case "${'$'}arg" in
+                    --rootfs=*) [ -z "${'$'}selected_root" ] || return 2; selected_root=${'$'}arg ;;
+                esac
+            done < "${'$'}1/cmdline"
+            [ "${'$'}reached_guest" = 1 ] && [ -n "${'$'}selected_root" ] || return 2
+            [ "${'$'}selected_root" = "${'$'}expected" ]
+        }
+    """.trimIndent()
+
+    /** Runs fixed su text and returns stdout, or null when su is missing, times out, or fails. */
+    private fun runSuCapture(command: String, seconds: Long = 10): String? {
+        val su = suPath() ?: return null
+        return try {
+            val p = ProcessBuilder(su, "-c", command)
+                .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).start()
+            if (!p.waitFor(seconds, TimeUnit.SECONDS)) {
+                p.destroyForcibly()
+                return null
+            }
+            val text = p.inputStream.bufferedReader().use { it.readText() }
+            if (p.exitValue() == 0) text else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+/**
+ * What the `.root-dirty` marker's content means for recovery. [Absent] and [Blank] carry no live
+ * identity; [Corrupt] means the content names no usable executable and needs a process-group sweep.
+ */
+internal sealed class RootMarker {
+    object Absent : RootMarker()
+    object Blank : RootMarker()
+    data class Recoverable(val executable: String) : RootMarker()
+    object Corrupt : RootMarker()
+}
+
+/** What to do when the default port is already taken. */
+internal enum class PortAction { BIND, RECLAIM, FALLBACK }
+
+/**
+ * Pure port decision: bind when free; reclaim (stop this runtime's PRoot group, then retry 3080)
+ * when our own engine held it; otherwise move to another free port but log who holds 3080, so the
+ * shift is never silent and an unrelated program can never block the app from starting.
+ */
+internal fun portAction(initialFree: Boolean, reclaimedOwnProot: Boolean): PortAction = when {
+    initialFree -> PortAction.BIND
+    reclaimedOwnProot -> PortAction.RECLAIM
+    else -> PortAction.FALLBACK
 }

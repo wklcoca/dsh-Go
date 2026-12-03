@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import io.github.ccch1mneyyy.dsh_app.phone.PhoneControl
+import io.github.ccch1mneyyy.dsh_app.rootexec.RootExecBridge
 import io.github.ccch1mneyyy.dsh_app.phone.DiagnosticsTool
 import org.json.JSONArray
 import org.json.JSONObject
@@ -618,6 +619,10 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 PhoneStorage.syncShortcut(installer.rootfs, storage)
                 // Phone control: bridge up and guest files written before DSH starts; off in safe mode.
                 val phone = PhoneControl.get(app).prepareLaunch(installer.rootfs, safe) { log(it, "system") }
+                // Root exec: off in safe mode, and only with root mode on and a working su.
+                RootExecBridge.prepareLaunch(
+                    installer.rootfs, safe, rootModeEnabled() && RootMode.available(),
+                ) { log(it, "system") }
                 val searchOverlay = !safe && SessionSearchGuest.writeFiles(installer.rootfs)
                 if (!safe && !searchOverlay) {
                     log("[dsh-app] message search overlay not written; searching matches titles only", "system")
@@ -689,6 +694,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                 } ?: run {
                     launchStore?.close()
                     PhoneControl.get(app).onEngineStopped()
+                    RootExecBridge.stop()
                     return@execute
                 }
                 timeline.spawned()
@@ -713,6 +719,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
                     if (gen != runGen) return@execute
                     process = null
                     PhoneControl.get(app).onEngineStopped()
+                    RootExecBridge.stop()
                     if (launched?.tawc == true && stopGen < gen && !resetting) {
                         // A tawcroot start that threw: the same fallback as onExit's, unless
                         // onExit (through awaitExit) already took it.
@@ -1187,6 +1194,7 @@ class RuntimeController private constructor(private val app: Context) : DshProce
             else if (!expected && stopGen < runGen) source.launchDiagnostics.failed("exit:$code")
             process = null
             PhoneControl.get(app).onEngineStopped()
+            RootExecBridge.stop()
             baseUrl = null
             token = null
             healthyAt = null

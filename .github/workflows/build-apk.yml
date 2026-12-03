@@ -156,7 +156,18 @@ jobs:
       # Build the bundled arm64 runtime from this checkout so every pinned patch
       # (including list-subagent-models-clarity) is in the bundle. Explicit
       # timeout: the download-heavy build is the long pole.
+      # The runtime is only rebuilt when its sources or patches change; a cached
+      # bundle keeps later builds as fast as the old flow while still carrying
+      # every fork patch (the key hashes runtime/ including runtime/patches).
+      - name: Cache the arm64 runtime bundle
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: runtime/out/arm64-v8a
+          key: preview-runtime-v1-${{ runner.os }}-${{ hashFiles('runtime/**', '!runtime/out/**', '!runtime/.cache/**') }}
+
       - name: Build arm64 runtime from source (pinned patches)
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
         timeout-minutes: 60
         run: runtime/build-runtime.sh arm64-v8a
 

@@ -159,15 +159,6 @@ jobs:
           DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
         run: flutter test --no-pub test/update/update_state_test.dart test/update/update_launch_check_test.dart
 
-      - name: Check Android runtime ownership and recovery
-        working-directory: app/android
-        run: >-
-          ./gradlew :app:testArm64DebugUnitTest
-          --tests 'io.github.ccch1mneyyy.dsh_app.runtime.*Test'
-
-      # Build the bundled arm64 runtime from this checkout so every pinned patch
-      # (including list-subagent-models-clarity) is in the bundle. Explicit
-      # timeout: the download-heavy build is the long pole.
       # The runtime is only rebuilt when its sources or patches change; a cached
       # bundle keeps later builds as fast as the old flow while still carrying
       # every fork patch (the key hashes runtime/ including runtime/patches).

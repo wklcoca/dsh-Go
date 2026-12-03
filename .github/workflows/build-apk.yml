@@ -19,6 +19,12 @@ name: build-apk
 
 on:
   workflow_dispatch:
+    inputs:
+      channel:
+        description: preview (.preview, test key) or release (.dev, existing key)
+        type: choice
+        options: [preview, release]
+        default: preview
 
 permissions:
   contents: read
@@ -32,8 +38,8 @@ env:
   GRADLE_VERSION: "9.3.1"
   # runtime/tawcroot/source.json ndkVersion; libtawcroot.so is compiled with it.
   TAWC_NDK_VERSION: "28.2.13676358"
-  PREVIEW_PACKAGE: "io.github.ccch1mneyyy.dsh_app.preview"
-  PREVIEW_CERT_SHA256: "0304b49500e3fa463286c8a0eb74cd1b57f42bc83911fc886d57be00fb6aaae5"
+  TARGET_PACKAGE: ${{ inputs.channel == 'release' && 'io.github.ccch1mneyyy.dsh_app.dev' || 'io.github.ccch1mneyyy.dsh_app.preview' }}
+  TARGET_CERT_SHA256: ${{ inputs.channel == 'release' && '52c41836db68c25fb2b37c3edfc2b51a3555b6c290163d3d3c4294a35a4d5f21' || '0304b49500e3fa463286c8a0eb74cd1b57f42bc83911fc886d57be00fb6aaae5' }}
 
 jobs:
   apk:
@@ -138,6 +144,7 @@ jobs:
 
       # Preview signing: only the DSH_PREVIEW_* secrets; never fall back to debug.
       - name: Configure preview signing (fail if any secret missing)
+        if: inputs.channel != 'release'
         env:
           KEYSTORE_B64: ${{ secrets.DSH_PREVIEW_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.DSH_PREVIEW_KEYSTORE_PASSWORD }}
@@ -174,12 +181,59 @@ jobs:
           PY
           echo "using preview keystore"
 
+      - name: Configure release signing (fail if any secret missing)
+        if: inputs.channel == 'release'
+        env:
+          KEYSTORE_B64: ${{ secrets.DSH_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.DSH_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.DSH_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.DSH_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          for v in KEYSTORE_B64 KS_PASS KEY_PASS KEY_ALIAS; do
+            if [ -z "${!v:-}" ]; then echo "::error::missing signing secret: $v"; exit 1; fi
+          done
+          umask 077
+          mkdir -p app/android/keys
+          printf '%s' "$KEYSTORE_B64" | base64 -d > app/android/keys/dsh-release.jks
+          [ -s app/android/keys/dsh-release.jks ] || { echo "::error::decoded keystore is empty"; exit 1; }
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          def properties_escape(value):
+              encoded = json.dumps(value, ensure_ascii=True)[1:-1]
+              if value.startswith(" "):
+                  encoded = "\\" + encoded
+              return encoded
+
+          entries = {
+              "storeFile": os.environ["GITHUB_WORKSPACE"] + "/app/android/keys/dsh-release.jks",
+              "storePassword": os.environ["KS_PASS"],
+              "keyAlias": os.environ["KEY_ALIAS"],
+              "keyPassword": os.environ["KEY_PASS"],
+          }
+          path = Path("app/android/key.properties")
+          path.write_text("".join(f"{key}={properties_escape(value)}\n" for key, value in entries.items()), encoding="ascii")
+          path.chmod(0o600)
+          PY
+          echo "using release keystore"
+
       - name: Build signed preview APK
+        if: inputs.channel != 'release'
         timeout-minutes: 45
         run: |
           set -euo pipefail
           chmod +x tooling/build-apk.sh
           tooling/build-apk.sh --release -f arm64 --side --no-companion
+
+      - name: Build signed release APK
+        if: inputs.channel == 'release'
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          chmod +x tooling/build-apk.sh
+          tooling/build-apk.sh --release -f arm64 --no-companion
 
       # Verify package id, v1/v2/v3 signature, pinned preview cert, digest, and
       # that the shipped runtime really carries the migrated patch.
@@ -190,21 +244,21 @@ jobs:
           APK="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
           [ -f "$APK" ] || { echo "::error::APK not found: $APK"; exit 1; }
           mkdir -p dist
-          cp "$APK" dist/dsh-go-preview-arm64.apk
+          cp "$APK" dist/dsh-go-${{ inputs.channel }}-arm64.apk
           python3 .github/scripts/verify_preview_apk.py \
-            --apk dist/dsh-go-preview-arm64.apk \
-            --package "$PREVIEW_PACKAGE" \
+            --apk dist/dsh-go-${{ inputs.channel }}-arm64.apk \
+            --package "$TARGET_PACKAGE" \
             --expect-version 1.6.1 \
-            --expect-cert-sha256 "$PREVIEW_CERT_SHA256" \
+            --expect-cert-sha256 "$TARGET_CERT_SHA256" \
             --out-dir dist
 
-      - name: Upload preview APK + SHA256SUMS + metadata
+      - name: Upload APK + SHA256SUMS + metadata
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dsh-go-preview-apk
+          name: dsh-go-${{ inputs.channel }}-apk
           path: |
-            dist/dsh-go-preview-arm64.apk
+            dist/dsh-go-${{ inputs.channel }}-arm64.apk
             dist/SHA256SUMS
             dist/metadata.txt
             dist/apksigner.txt

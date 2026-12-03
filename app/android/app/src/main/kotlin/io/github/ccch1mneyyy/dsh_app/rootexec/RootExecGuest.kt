@@ -26,7 +26,7 @@ object RootExecGuest {
         val dir = client.parentFile
         if (Files.isSymbolicLink(dir.toPath())) throw IOException("refusing symlinked ${dir.path}")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("could not create ${dir.path}")
-        writeAtomic(client, CLIENT_JS, executable = true)
+        writeAtomic(client, CLIENT_JS, executable = true, rootfs = rootfs)
     }
 
     /** Writes this launch's endpoint and token at 0600. */
@@ -34,7 +34,7 @@ object RootExecGuest {
         val dir = PhoneGuest.guestFile(rootfs, STATE_DIR)
         if (Files.isSymbolicLink(dir.toPath()) || (dir.exists() && !dir.isDirectory)) dir.delete()
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("could not create ${dir.path}")
-        writeAtomic(File(dir, "bridge.json"), PhoneGuest.config(endpoint), executable = false)
+        writeAtomic(File(dir, "bridge.json"), PhoneGuest.config(endpoint), executable = false, rootfs = rootfs)
     }
 
     fun clearConfig(rootfs: File) {
@@ -44,8 +44,11 @@ object RootExecGuest {
         }
     }
 
-    private fun writeAtomic(file: File, text: String, executable: Boolean) {
-        val tmp = File(file.parentFile, ".${file.name}.dsh-app-${System.nanoTime()}.tmp")
+    private fun writeAtomic(file: File, text: String, executable: Boolean, rootfs: File) {
+        // An upgrade can leave dsh-root as a symlink to the previous runtime's copy. Write through
+        // it when its target stays inside this rootfs; otherwise replace the link itself.
+        val dest = linkTargetInside(file, rootfs) ?: file
+        val tmp = File(dest.parentFile, ".${dest.name}.dsh-app-${System.nanoTime()}.tmp")
         try {
             tmp.createNewFile()
             tmp.setReadable(false, false)
@@ -59,10 +62,27 @@ object RootExecGuest {
             }
             tmp.setWritable(true, true)
             tmp.writeText(text)
-            if (!tmp.renameTo(file)) throw IOException("could not replace ${file.path}")
+            if (!tmp.renameTo(dest)) throw IOException("could not replace ${dest.path}")
         } finally {
             if (tmp.exists()) tmp.delete()
         }
+    }
+
+    /** Resolves a symlink whose target lies inside this rootfs; null for a plain file. */
+    private fun linkTargetInside(file: File, rootfs: File): File? {
+        val path = file.toPath()
+        if (!Files.isSymbolicLink(path)) return null
+        val real = try {
+            path.toRealPath()
+        } catch (_: Exception) {
+            return null
+        }
+        val base = try {
+            rootfs.canonicalFile.toPath()
+        } catch (_: Exception) {
+            return null
+        }
+        return real.toFile().takeIf { it.isFile && real.normalize().startsWith(base.normalize()) }
     }
 
     // Written without a dollar sign so the Kotlin raw string needs no escaping. Carries no secret:

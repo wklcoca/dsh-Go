@@ -135,8 +135,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -q
-          apt-get download fonts-noto-cjk="$NOTO_CJK_VERSION"
-          dpkg-deb -x fonts-noto-cjk_*.deb preview-fonts
+          apt-get download fonts-noto-cjk="$NOTO_CJK_VERSION" fonts-noto-cjk-extra="$NOTO_CJK_VERSION"
+          for deb in fonts-noto-cjk*.deb; do dpkg-deb -x "$deb" preview-fonts; done
           mkdir -p ~/test-fonts
           cp preview-fonts/usr/share/fonts/opentype/noto/NotoSansCJK-{Regular,Bold,Light}.ttc ~/test-fonts/
           sudo install -Dm644 -t "$DSH_TEST_FONT_DIR" ~/test-fonts/NotoSansCJK-{Regular,Bold,Light}.ttc

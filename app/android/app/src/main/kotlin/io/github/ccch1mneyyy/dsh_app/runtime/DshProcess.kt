@@ -320,7 +320,7 @@ class DshProcess(
         val out = pump(p.inputStream.bufferedReader(), "stdout")
         val err = pump(p.errorStream.bufferedReader(), "stderr")
         // Record the process group after starting the pumps so a chatty startup cannot block on a full pipe.
-        if (rootMode) recordRootGroup(p) else instanceLock?.record(p.pid(), 0)
+        if (rootMode) recordRootGroup(p) else instanceLock?.record(processPid(p), 0)
         waiter = thread(name = "dsh-wait", isDaemon = true) {
             val code = try { p.waitFor() } catch (_: InterruptedException) { -1 }
             startupSignal.countDown()
@@ -496,9 +496,14 @@ class DshProcess(
             if (group <= 0) Thread.sleep(150)
         }
         enginePgid = group
-        instanceLock?.record(p.pid(), group)
-        if (group > 0) listener.onLog("[dsh-app] root runtime process group $group recorded (pid ${p.pid()})", "system")
+        instanceLock?.record(processPid(p), group)
+        if (group > 0) listener.onLog("[dsh-app] root runtime process group $group recorded (pid ${processPid(p)})", "system")
     }
+
+    /** Child pid via the JDK field; Android's java.lang.Process stubs do not expose pid(). */
+    private fun processPid(p: Process): Int = runCatching {
+        p.javaClass.getDeclaredField("pid").apply { isAccessible = true }.getInt(p)
+    }.getOrDefault(0)
 
     @Synchronized private fun releaseInstanceLock() {
         val held = instanceLock ?: return

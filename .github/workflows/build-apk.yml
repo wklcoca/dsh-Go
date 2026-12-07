@@ -42,7 +42,7 @@ env:
   GRADLE_VERSION: "9.3.1"
   # runtime/tawcroot/source.json ndkVersion; libtawcroot.so is compiled with it.
   TAWC_NDK_VERSION: "28.2.13676358"
-  CHANNEL: ${{ inputs.channel || 'release' }}
+  BUILD_CHANNEL: ${{ inputs.channel || 'release' }}
   TARGET_PACKAGE: ${{ (inputs.channel || 'release') == 'release' && 'io.github.ccch1mneyyy.dsh_app.dev' || 'io.github.ccch1mneyyy.dsh_app.preview' }}
   TARGET_CERT_SHA256: ${{ (inputs.channel || 'release') == 'release' && '52c41836db68c25fb2b37c3edfc2b51a3555b6c290163d3d3c4294a35a4d5f21' || '0304b49500e3fa463286c8a0eb74cd1b57f42bc83911fc886d57be00fb6aaae5' }}
 
@@ -149,7 +149,7 @@ jobs:
 
       # Preview signing: only the DSH_PREVIEW_* secrets; never fall back to debug.
       - name: Configure preview signing (fail if any secret missing)
-        if: env.CHANNEL != 'release'
+        if: env.BUILD_CHANNEL != 'release'
         env:
           KEYSTORE_B64: ${{ secrets.DSH_PREVIEW_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.DSH_PREVIEW_KEYSTORE_PASSWORD }}
@@ -187,7 +187,7 @@ jobs:
           echo "using preview keystore"
 
       - name: Configure release signing (fail if any secret missing)
-        if: env.CHANNEL == 'release'
+        if: env.BUILD_CHANNEL == 'release'
         env:
           KEYSTORE_B64: ${{ secrets.DSH_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.DSH_KEYSTORE_PASSWORD }}
@@ -225,7 +225,7 @@ jobs:
           echo "using release keystore"
 
       - name: Build signed preview APK
-        if: env.CHANNEL != 'release'
+        if: env.BUILD_CHANNEL != 'release'
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -233,7 +233,7 @@ jobs:
           tooling/build-apk.sh --release -f arm64 --side --no-companion
 
       - name: Build signed release APK
-        if: env.CHANNEL == 'release'
+        if: env.BUILD_CHANNEL == 'release'
         timeout-minutes: 45
         run: |
           set -euo pipefail
@@ -249,9 +249,9 @@ jobs:
           APK="app/build/app/outputs/flutter-apk/app-arm64-release.apk"
           [ -f "$APK" ] || { echo "::error::APK not found: $APK"; exit 1; }
           mkdir -p dist
-          cp "$APK" dist/dsh-go-${{ env.CHANNEL }}-arm64.apk
+          cp "$APK" dist/dsh-go-${{ env.BUILD_CHANNEL }}-arm64.apk
           python3 .github/scripts/verify_preview_apk.py \
-            --apk dist/dsh-go-${{ env.CHANNEL }}-arm64.apk \
+            --apk dist/dsh-go-${{ env.BUILD_CHANNEL }}-arm64.apk \
             --package "$TARGET_PACKAGE" \
             --expect-version 1.6.1 \
             --expect-cert-sha256 "$TARGET_CERT_SHA256" \
@@ -261,9 +261,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: dsh-go-${{ env.CHANNEL }}-apk
+          name: dsh-go-${{ env.BUILD_CHANNEL }}-apk
           path: |
-            dist/dsh-go-${{ env.CHANNEL }}-arm64.apk
+            dist/dsh-go-${{ env.BUILD_CHANNEL }}-arm64.apk
             dist/SHA256SUMS
             dist/metadata.txt
             dist/apksigner.txt

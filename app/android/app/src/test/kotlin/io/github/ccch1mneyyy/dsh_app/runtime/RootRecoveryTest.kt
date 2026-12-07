@@ -43,6 +43,14 @@ class RootRecoveryTest {
         assertEquals(PortAction.FALLBACK, portAction(initialFree = false, reclaimedOwnProot = false))
     }
 
+    @Test fun anUnreadableProcessEntryNeverAbortsTheSweep() {
+        // SELinux hides some /proc entries; "unknown" must mean "skip", not "fail the whole check".
+        val group = RootMode.stopProotGroupsCommand("/data/user/0/app/files/runtime/rootfs", 9000)
+        assertFalse(group.contains("2) exit 1"))
+        val single = RootMode.stopProotCommand("/data/user/0/app/files/runtime/rootfs", "/data/app/x/libproot.so")
+        assertFalse(single.contains("2) exit 1"))
+    }
+
     @Test fun lockFileParsesOnlyPositiveIdentities() {
         assertEquals(EngineLockFile.Owner(1234, 1234), EngineLockFile.parseOwner("1234 1234\n"))
         assertEquals(EngineLockFile.Owner(10, 0), EngineLockFile.parseOwner("  10\t0  "))

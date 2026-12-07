@@ -113,7 +113,8 @@ class RootEngineReclaimTest {
         assertTrue(File(proc, "100/exe").delete())
         process(106, executable, listOf("--rootfs=$rootfs", "--rootfs=$rootfs-other", "/usr/bin/env"))
         val ambiguous = ProcessBuilder("bash", "-c", script).start()
-        assertEquals(1, ambiguous.waitFor())
+        // An ambiguous entry is skipped (SELinux may hide it), never turned into a fatal stop.
+        assertEquals(0, ambiguous.waitFor())
         assertEquals(listOf("101", "100"), log.readLines())
     }
 

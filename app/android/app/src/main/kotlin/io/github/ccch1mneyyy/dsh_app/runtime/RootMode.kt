@@ -119,7 +119,7 @@ object RootMode {
         for pass in quit check; do
             for proc in "${'$'}proc_root"/[0-9]*; do
                 owned "${'$'}proc"
-                case "${'$'}?" in 1) continue ;; 2) exit 1 ;; esac
+                case "${'$'}?" in 1) continue ;; 2) continue ;; esac
                 [ "${'$'}pass" = quit ] || exit 1
                 started=${'$'}(start_time "${'$'}proc") || exit 1
                 owned "${'$'}proc" && [ "${'$'}(start_time "${'$'}proc")" = "${'$'}started" ] || exit 1
@@ -227,10 +227,10 @@ object RootMode {
         [ -z "${'$'}groups" ] || sleep 1
         for proc in "${'$'}proc_root"/[0-9]*; do
             owned "${'$'}proc"
-            case "${'$'}?" in 1) continue ;; 2) exit 1 ;; esac
+            case "${'$'}?" in 1) continue ;; 2) continue ;; esac
             exit 1
         done
-        [ "${'$'}uncertain" = 1 ] && exit 1
+        # Unreadable entries (SELinux) are "unknown", not "left over"; never block on them.
         exit 0
     """.trimIndent()
 

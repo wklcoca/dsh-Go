@@ -304,10 +304,10 @@ class DshProcess(
         }
         // Root mode: kill any orphaned PRoot process groups for this rootfs before adding another.
         if (rootMode && !RootMode.stopProotGroups(rootfs)) {
-            releaseInstanceLock()
-            throw IllegalStateException(
-                "root runtime cleanup incomplete; a leftover PRoot is still running. " +
-                    "Run: su -c 'pkill -9 -f libproot'")
+            // Never refuse to launch on an unverifiable sweep (SELinux hides some /proc entries).
+            // The instance lock and port rules still keep a second engine from starting behind it.
+            listener.onLog("[dsh-app] PRoot sweep before launch was inconclusive; continuing. " +
+                "If an old engine still runs: su -c 'pkill -9 -f libproot'", "system")
         }
         val p = try {
             builder.start()
@@ -632,10 +632,10 @@ class DshProcess(
         val path = rootDirty.toPath()
         if (Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return true
         if (!Files.isRegularFile(path, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            return refuseMarker("root runtime marker is not a regular file")
+            return forceDropMarker("root runtime marker is not a regular file")
         }
         val content = runCatching { rootDirty.readText() }.getOrElse {
-            return refuseMarker("root runtime marker cannot be read (${it.javaClass.simpleName})")
+            return forceDropMarker("root runtime marker cannot be read (${it.javaClass.simpleName})")
         }
         return when (val marker = RootMode.markerContent(content, nativeProot.canonicalPath, context.packageName)) {
             RootMarker.Absent -> true
@@ -643,7 +643,7 @@ class DshProcess(
                 // An interrupted write left an empty marker: there is no identity to clean, so drop
                 // it and continue. Treating it as "still running" was the permanent deadlock.
                 listener.onLog("[dsh-app] root runtime marker was empty; an interrupted write left no residue, removing it", "system")
-                if (!rootDirty.delete() && rootDirty.exists()) refuseMarker("root runtime marker could not be removed") else true
+                forceDropMarker("root runtime marker was empty")
             }
             is RootMarker.Recoverable -> recoverRecordedProot(marker.executable)
             RootMarker.Corrupt -> recoverCorruptMarker()
@@ -656,35 +656,39 @@ class DshProcess(
             RootMode.stopProot(rootfs, executable) && RootMode.reclaim(rootfs) &&
                 RootMode.reclaimEngine(rootfs) && rootDirty.delete()
         }.getOrDefault(false)
-        return if (cleaned) true else refuseMarker("root runtime cleanup incomplete")
+        // A leftover engine that cannot be verified (SELinux hides its /proc entry) must never block
+        // the app: drop the marker and start. The lock and port rules keep a second engine out.
+        return cleaned || forceDropMarker("root runtime cleanup could not be verified")
     }
 
     /**
      * The marker names no executable we can use, but it may still point at a live PRoot (an older
-     * install path, or a truncated write). Sweep this rootfs's PRoot process groups first; only when
-     * that sweep confirms nothing is left do we drop the marker and continue. If a process cannot be
-     * seen or killed, refuse and print the marker path plus a command the user can run.
+     * install path, or a truncated write). Sweep this rootfs's PRoot process groups, reclaim, then
+     * drop the marker. Any uncertainty is logged rather than turned into a permanent refusal.
      */
     private fun recoverCorruptMarker(): Boolean {
         listener.onLog("[dsh-app] root runtime marker content is unreadable; sweeping this runtime's PRoot process groups", "system")
-        if (!RootMode.available()) return refuseMarker("root runtime marker is unreadable and su is unavailable")
-        if (!RootMode.stopProotGroups(rootfs)) {
-            return refuseMarker("root runtime marker is unreadable and a PRoot process could not be cleared")
-        }
+        val swept = RootMode.available() && RootMode.stopProotGroups(rootfs)
         val reclaimed = runCatching { RootMode.reclaim(rootfs) && RootMode.reclaimEngine(rootfs) }.getOrDefault(false)
-        if (!reclaimed) return refuseMarker("root runtime marker is unreadable and rootfs ownership could not be reclaimed")
-        if (!rootDirty.delete() && rootDirty.exists()) return refuseMarker("root runtime marker could not be removed")
-        return true
+        if (!swept) listener.onLog("[dsh-app] PRoot sweep was inconclusive (su missing or /proc unreadable); continuing", "system")
+        if (!reclaimed) listener.onLog("[dsh-app] rootfs ownership reclaim was inconclusive; continuing", "system")
+        return forceDropMarker("root runtime marker was unreadable")
     }
 
-    /** Log the diagnostic the user actually needs: the marker's path and how to clear a stuck PRoot. */
-    private fun refuseMarker(reason: String): Boolean {
+    /**
+     * Last resort: remove the marker so a damaged marker can never wedge the app again. If it cannot
+     * be removed the next launch simply retries; it is never treated as "still running".
+     */
+    private fun forceDropMarker(reason: String): Boolean {
         listener.onLog(
-            "[dsh-app] $reason; marker: ${rootDirty.absolutePath}. Clear it manually with: " +
-                "su -c 'pkill -9 -f libproot' && rm -f '${rootDirty.absolutePath}'",
+            "[dsh-app] $reason; dropping marker ${rootDirty.absolutePath} to keep the app usable. " +
+                "If an old engine is still running, clear it with: su -c 'pkill -9 -f libproot'",
             "system",
         )
-        return false
+        if (!rootDirty.delete() && rootDirty.exists()) {
+            listener.onLog("[dsh-app] could not remove ${rootDirty.absolutePath}; continuing anyway", "system")
+        }
+        return true
     }
 
     private fun reapStraysLocked(allowObservationGap: Boolean): CleanupResult {

@@ -26,6 +26,11 @@ object RootExecGuest {
         val dir = client.parentFile
         if (Files.isSymbolicLink(dir.toPath())) throw IOException("refusing symlinked ${dir.path}")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("could not create ${dir.path}")
+        // An upgrade can leave dsh-root as a symlink to the old runtime's /root/tools copy; an
+        // absolute target does not resolve here, so replace the link with a real file.
+        if (Files.isSymbolicLink(client.toPath()) && !client.delete()) {
+            throw IOException("could not remove the old dsh-root symlink")
+        }
         writeAtomic(client, CLIENT_JS, executable = true, rootfs = rootfs)
     }
 
@@ -47,7 +52,7 @@ object RootExecGuest {
     private fun writeAtomic(file: File, text: String, executable: Boolean, rootfs: File) {
         // An upgrade can leave dsh-root as a symlink to the previous runtime's copy. Write through
         // it when its target stays inside this rootfs; otherwise replace the link itself.
-        val dest = linkTargetInside(file, rootfs) ?: file
+        val dest = file
         val tmp = File(dest.parentFile, ".${dest.name}.dsh-app-${System.nanoTime()}.tmp")
         try {
             tmp.createNewFile()
@@ -68,22 +73,6 @@ object RootExecGuest {
         }
     }
 
-    /** Resolves a symlink whose target lies inside this rootfs; null for a plain file. */
-    private fun linkTargetInside(file: File, rootfs: File): File? {
-        val path = file.toPath()
-        if (!Files.isSymbolicLink(path)) return null
-        val real = try {
-            path.toRealPath()
-        } catch (_: Exception) {
-            return null
-        }
-        val base = try {
-            rootfs.canonicalFile.toPath()
-        } catch (_: Exception) {
-            return null
-        }
-        return real.toFile().takeIf { it.isFile && real.normalize().startsWith(base.normalize()) }
-    }
 
     // Written without a dollar sign so the Kotlin raw string needs no escaping. Carries no secret:
     // the endpoint and token are read from the 0600 bridge.json at run time.

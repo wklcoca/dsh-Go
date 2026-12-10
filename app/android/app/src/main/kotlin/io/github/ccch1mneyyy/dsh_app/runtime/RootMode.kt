@@ -211,79 +211,32 @@ object RootMode {
     }.getOrNull() ?: 0
 
     /**
-     * Kill this rootfs's PRoot process groups through su before a new launch.
-     *
-     * Matches any executable named `libproot.so` whose guest command names this rootfs, so an
-     * orphan left by an older install path is caught too. The whole group is killed (node and
-     * relay.cjs are children of PRoot). Returns true only when a re-scan shows no owned process
-     * and no ambiguity; a group equal to the app's own is never signalled.
+     * Kill this rootfs's PRoot processes through su. Matching by the literal `libproot.so ...
+     * --rootfs=<this rootfs>` pattern avoids reading every /proc entry (SELinux hides many) and
+     * catches an engine left by an older install path. Returns true only when a re-check finds none.
      */
-    fun stopProotGroups(rootfs: File): Boolean =
-        isolated(stopProotGroupsCommand(rootfs.canonicalPath, appProcessGroup()), 15)
+    fun stopProotGroups(rootfs: File): Boolean {
+        val pattern = prootPattern(rootfs)
+        return isolated(
+            "pkill -9 -f " + quote(pattern) + " 2>/dev/null; sleep 1; " +
+                "pgrep -f " + quote(pattern) + " >/dev/null 2>&1 && exit 1; exit 0",
+            20,
+        )
+    }
 
-    internal fun stopProotGroupsCommand(root: String, appGroup: Int = 0, procRoot: String = "/proc"): String = """
-        [ "${'$'}(id -u)" = 0 ] || exit 1
-        proc_root=${quote(procRoot)}
-        expected=${quote("--rootfs=$root")}
-        app_group=$appGroup
-        [ -r "${'$'}proc_root/1/stat" ] && [ -r "${'$'}proc_root" ] && [ -x "${'$'}proc_root" ] || exit 1
-        ${ownedProotFunction()}
-        group_of() {
-            IFS= read -r stat < "${'$'}1/stat" || return 1
-            set -- ${'$'}{stat##*) }
-            [ "${'$'}#" -ge 3 ] || return 1
-            printf '%s' "${'$'}{3}"
-        }
-        groups=''
-        uncertain=0
-        for proc in "${'$'}proc_root"/[0-9]*; do
-            owned "${'$'}proc"
-            case "${'$'}?" in 1) continue ;; 2) uncertain=1; continue ;; esac
-            group=${'$'}(group_of "${'$'}proc") || { uncertain=1; continue; }
-            [ "${'$'}app_group" -gt 0 ] && [ "${'$'}group" = "${'$'}app_group" ] && { uncertain=1; continue; }
-            case " ${'$'}groups " in *" ${'$'}group "*) ;; *) groups="${'$'}groups ${'$'}group" ;; esac
-        done
-        for group in ${'$'}groups; do
-            kill -9 "-${'$'}group" 2>/dev/null || uncertain=1
-        done
-        [ -z "${'$'}groups" ] || sleep 1
-        for proc in "${'$'}proc_root"/[0-9]*; do
-            owned "${'$'}proc"
-            case "${'$'}?" in 1) continue ;; 2) continue ;; esac
-            exit 1
-        done
-        # Unreadable entries (SELinux) are "unknown", not "left over"; never block on them.
-        exit 0
-    """.trimIndent()
+    /** The pgrep/pkill pattern that names only this runtime's PRoot (libproot + its rootfs). */
+    internal fun prootPattern(rootfs: File): String = "libproot\\.so.*--rootfs=" + rootfs.canonicalPath
 
     /** The process group of this rootfs's live PRoot, or null (none, unknown, or shared with the app). */
     fun prootGroup(rootfs: File): Int? {
         val app = appProcessGroup()
-        val text = captureIsolated(prootGroupCommand(rootfs.canonicalPath, app)) ?: return null
+        val text = captureIsolated(
+            "ps -A -o PGID,ARGS 2>/dev/null | grep -F -- " + quote("--rootfs=" + rootfs.canonicalPath) +
+                " | grep -F libproot | awk 'NR==1{print \$1}'",
+        ) ?: return null
         val group = text.trim().toIntOrNull() ?: return null
         return group.takeIf { it > 0 && it != app }
     }
-
-    internal fun prootGroupCommand(root: String, appGroup: Int = 0, procRoot: String = "/proc"): String = """
-        [ "${'$'}(id -u)" = 0 ] || exit 1
-        proc_root=${quote(procRoot)}
-        expected=${quote("--rootfs=$root")}
-        app_group=$appGroup
-        [ -r "${'$'}proc_root/1/stat" ] && [ -r "${'$'}proc_root" ] && [ -x "${'$'}proc_root" ] || exit 1
-        ${ownedProotFunction()}
-        for proc in "${'$'}proc_root"/[0-9]*; do
-            owned "${'$'}proc"
-            case "${'$'}?" in 1) continue ;; 2) exit 1 ;; esac
-            IFS= read -r stat < "${'$'}proc/stat" || exit 1
-            set -- ${'$'}{stat##*) }
-            [ "${'$'}#" -ge 3 ] || exit 1
-            group=${'$'}{3}
-            [ "${'$'}app_group" -gt 0 ] && [ "${'$'}group" = "${'$'}app_group" ] && exit 1
-            printf '%s' "${'$'}group"
-            exit 0
-        done
-        exit 0
-    """.trimIndent()
 
     /** Kill one process group through su. Never signals the app's own group. */
     fun killGroup(pgid: Int): Boolean {

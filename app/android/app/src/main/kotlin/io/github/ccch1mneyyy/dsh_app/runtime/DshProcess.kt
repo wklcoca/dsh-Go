@@ -99,16 +99,24 @@ class DshProcess(
         check(process == null) { "already started" }
         // One engine per runtime. Take the lock before any cleanup, so a second launch never sweeps
         // away the engine a first launch is already running.
-        val lock = EngineInstanceLock(File(context.filesDir, "runtime/.engine.lock"))
-        when (val locked = lock.acquire()) {
-            is EngineInstanceLock.Result.Busy -> {
-                val owner = locked.owner
-                val alive = owner != null && EngineLockFile.alive(owner.pid)
-                throw IllegalStateException(
-                    if (alive) "another DSH engine is already running for this runtime (pid ${owner!!.pid}); stop it first"
-                    else "another DSH launch still holds the runtime lock; retry when it finishes")
+        val lockFile = File(context.filesDir, "runtime/.engine.lock")
+        val lock = EngineInstanceLock(lockFile)
+        var acquired = lock.acquire()
+        if (acquired is EngineInstanceLock.Result.Busy) {
+            // A killed app leaves the file behind with the last engine's pid/pgid. If that engine is
+            // still alive (ppid=1 orphan), stop its group first; then a fresh lock can be taken.
+            val owner = acquired.owner
+            if (owner != null && EngineLockFile.alive(owner.pid)) {
+                listener.onLog("[dsh-app] a previous engine (pid ${owner.pid}) still holds this runtime; stopping it", "system")
+                if (owner.pgid > 0) RootMode.killGroup(owner.pgid)
+                RootMode.stopProotGroups(rootfs)
             }
-            EngineInstanceLock.Result.Acquired -> Unit
+            runCatching { lockFile.delete() }
+            acquired = lock.acquire()
+        }
+        if (acquired is EngineInstanceLock.Result.Busy) {
+            throw IllegalStateException(
+                "另一个 DSH 引擎仍在运行 (pid ${acquired.owner?.pid ?: 0})；请先在设置里停止引擎后重试")
         }
         instanceLock = lock
         listener.onLog("[dsh-app] engine lock acquired", "system")

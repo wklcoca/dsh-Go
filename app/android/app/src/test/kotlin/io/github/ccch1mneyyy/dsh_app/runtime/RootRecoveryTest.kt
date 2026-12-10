@@ -52,11 +52,15 @@ class RootRecoveryTest {
         assertFalse(w.contains("echo hi"))
     }
 
-    @Test fun anUnreadableProcessEntryNeverAbortsTheSweep() {
-        // SELinux hides some /proc entries; "unknown" must mean "skip", not "fail the whole check".
-        val group = RootMode.stopProotGroupsCommand("/data/user/0/app/files/runtime/rootfs", 9000)
-        assertFalse(group.contains("2) exit 1"))
-        val single = RootMode.stopProotCommand("/data/user/0/app/files/runtime/rootfs", "/data/app/x/libproot.so")
+    @Test fun theSweepPatternNamesOnlyThisRuntimesProot() {
+        // Matching by literal pattern avoids /proc reads that SELinux hides for the app domain.
+        val root = "/data/user/0/io.github.ccch1mneyyy.dsh_app.dev/files/runtime/rootfs"
+        val needle = RootMode.prootPattern(java.io.File(root))
+        assertTrue(needle.contains("libproot"))
+        assertTrue(needle.contains("--rootfs=$root"))
+        assertFalse(needle.contains("[0-9]"))
+        // The single-exe channel still tolerates an unreadable entry.
+        val single = RootMode.stopProotCommand(root, "/data/app/x/libproot.so")
         assertFalse(single.contains("2) exit 1"))
     }
 
@@ -69,13 +73,10 @@ class RootRecoveryTest {
         assertNull(EngineLockFile.parseOwner("12"))
     }
 
-    @Test fun groupSweepCommandNeverTargetsTheAppsOwnGroup() {
-        val root = "/data/user/0/io.github.ccch1mneyyy.dsh_app/files/runtime/rootfs"
-        val cmd = RootMode.stopProotGroupsCommand(root, appGroup = 9000)
-        assertTrue(cmd.contains("app_group=9000"))
-        assertTrue(cmd.contains("--rootfs=$root"))
-        assertTrue(cmd.contains("libproot.so"))
-        // The app's own group id must never become a literal kill target.
-        assertFalse(cmd.contains("-9000"))
+    @Test fun theSweepPatternIsLiteralAndRootfsScoped() {
+        val root = "/data/user/0/io.github.ccch1mneyyy.dsh_app.dev/files/runtime/rootfs"
+        val needle = RootMode.prootPattern(java.io.File(root))
+        assertTrue(needle.endsWith("--rootfs=$root"))
+        assertFalse(needle.contains("'"))
     }
 }

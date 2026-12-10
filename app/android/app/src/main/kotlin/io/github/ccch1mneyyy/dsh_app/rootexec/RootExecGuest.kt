@@ -26,12 +26,10 @@ object RootExecGuest {
         val dir = client.parentFile
         if (Files.isSymbolicLink(dir.toPath())) throw IOException("refusing symlinked ${dir.path}")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("could not create ${dir.path}")
-        // An upgrade can leave dsh-root as a symlink to the old runtime's /root/tools copy; an
-        // absolute target does not resolve here, so replace the link with a real file.
-        if (Files.isSymbolicLink(client.toPath()) && !client.delete()) {
-            throw IOException("could not remove the old dsh-root symlink")
-        }
-        writeAtomic(client, CLIENT_JS, executable = true, rootfs = rootfs)
+        // An upgrade can leave dsh-root as a guest-absolute symlink (e.g. /root/tools/dsh-root.cjs).
+        // Write the client to that guest file instead of fighting the link; the link then resolves.
+        val target = guestSymlinkTarget(client, rootfs)
+        writeAtomic(target, CLIENT_JS, executable = true, rootfs = rootfs)
     }
 
     /** Writes this launch's endpoint and token at 0600. */
@@ -47,6 +45,17 @@ object RootExecGuest {
             PhoneGuest.guestFile(rootfs, CONFIG).delete()
         } catch (_: Exception) {
         }
+    }
+
+    /** Maps a guest-absolute symlink (dsh-root -> /root/...) to the real file inside this rootfs. */
+    private fun guestSymlinkTarget(client: File, rootfs: File): File {
+        val path = client.toPath()
+        if (!Files.isSymbolicLink(path)) return client
+        val link = runCatching { Files.readSymbolicLink(path).toString() }.getOrNull() ?: return client
+        if (!link.startsWith("/")) return client
+        val target = File(rootfs, link.trimStart('/'))
+        target.parentFile?.mkdirs()
+        return if (target.parentFile?.isDirectory == true) target else client
     }
 
     private fun writeAtomic(file: File, text: String, executable: Boolean, rootfs: File) {

@@ -205,6 +205,11 @@ object RootMode {
         return fields.getOrNull(2)?.toIntOrNull()
     }
 
+    /** Process group of a pid we can read ourselves (e.g. our own child). */
+    fun groupOfPid(pid: Int): Int? = runCatching {
+        processGroup(File("/proc/$pid/stat").readText())
+    }.getOrNull()?.takeIf { it > 0 }
+
     /** This app's own process group. A group kill must never target it. */
     internal fun appProcessGroup(): Int = runCatching {
         processGroup(File("/proc/${android.os.Process.myPid()}/stat").readText())

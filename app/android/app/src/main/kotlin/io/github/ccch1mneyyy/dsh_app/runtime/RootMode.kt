@@ -235,12 +235,10 @@ object RootMode {
     /** The process group of this rootfs's live PRoot, or null (none, unknown, or shared with the app). */
     fun prootGroup(rootfs: File): Int? {
         val app = appProcessGroup()
-        val text = captureIsolated(
-            "ps -A -o PGID,ARGS 2>/dev/null | grep -F -- " + quote("--rootfs=" + rootfs.canonicalPath) +
-                " | grep -F libproot | awk 'NR==1{print \$1}'",
-        ) ?: return null
-        val group = text.trim().toIntOrNull() ?: return null
-        return group.takeIf { it > 0 && it != app }
+        // pgrep matches only this runtime's PRoot; its own /proc/<pid>/stat gives the group.
+        val text = captureIsolated("pgrep -f " + quote(prootPattern(rootfs)) + " 2>/dev/null | head -1") ?: return null
+        val pid = text.trim().toIntOrNull() ?: return null
+        return groupOfPid(pid)?.takeIf { it != app }
     }
 
     /** Kill one process group through su. Never signals the app's own group. */

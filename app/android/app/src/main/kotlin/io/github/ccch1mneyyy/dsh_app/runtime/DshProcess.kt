@@ -110,6 +110,7 @@ class DshProcess(
                 listener.onLog("[dsh-app] a previous engine (pid ${owner.pid}) still holds this runtime; stopping it", "system")
                 val group = if (owner.pgid > 0) owner.pgid else RootMode.groupOfPid(owner.pid) ?: 0
                 if (group > 0) RootMode.killGroup(group)
+                // Sweep by pattern as well: it needs no pgid and catches an engine whose pid is gone.
                 RootMode.stopProotGroups(rootfs)
             }
             runCatching { lockFile.delete() }
@@ -501,7 +502,7 @@ class DshProcess(
         var group = 0
         val deadline = System.nanoTime() + 2_000_000_000L
         while (group <= 0 && System.nanoTime() < deadline) {
-            group = RootMode.groupOfPid(processPid(p)) ?: RootMode.prootGroup(rootfs) ?: 0
+            group = RootMode.prootGroup(rootfs) ?: RootMode.groupOfPid(processPid(p)) ?: 0
             if (group <= 0) Thread.sleep(150)
         }
         enginePgid = group

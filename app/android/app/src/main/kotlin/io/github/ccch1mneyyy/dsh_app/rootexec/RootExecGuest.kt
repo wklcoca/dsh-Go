@@ -26,10 +26,18 @@ object RootExecGuest {
         val dir = client.parentFile
         if (Files.isSymbolicLink(dir.toPath())) throw IOException("refusing symlinked ${dir.path}")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("could not create ${dir.path}")
-        // An upgrade can leave dsh-root as a guest-absolute symlink (e.g. /root/tools/dsh-root.cjs).
-        // Write the client to that guest file instead of fighting the link; the link then resolves.
-        val target = guestSymlinkTarget(client, rootfs)
-        writeAtomic(target, CLIENT_JS, executable = true, rootfs = rootfs)
+        // An upgrade can leave dsh-root as a guest-absolute symlink to the previous runtime's copy.
+        // Writing through the link can fail, so try it first and fall back to the known target file.
+        var failure: Exception? = null
+        for (candidate in listOf(client, File(rootfs, "root/tools/dsh-root.cjs"))) {
+            try {
+                writeAtomic(candidate, CLIENT_JS, executable = true, rootfs = rootfs)
+                return
+            } catch (error: Exception) {
+                failure = error
+            }
+        }
+        throw IOException("could not write dsh-root: ${failure?.message}")
     }
 
     /** Writes this launch's endpoint and token at 0600. */
@@ -47,16 +55,6 @@ object RootExecGuest {
         }
     }
 
-    /** Maps a guest-absolute symlink (dsh-root -> /root/...) to the real file inside this rootfs. */
-    private fun guestSymlinkTarget(client: File, rootfs: File): File {
-        val path = client.toPath()
-        if (!Files.isSymbolicLink(path)) return client
-        val link = runCatching { Files.readSymbolicLink(path).toString() }.getOrNull() ?: return client
-        if (!link.startsWith("/")) return client
-        val target = File(rootfs, link.trimStart('/'))
-        target.parentFile?.mkdirs()
-        return if (target.parentFile?.isDirectory == true) target else client
-    }
 
     private fun writeAtomic(file: File, text: String, executable: Boolean, rootfs: File) {
         // An upgrade can leave dsh-root as a symlink to the previous runtime's copy. Write through

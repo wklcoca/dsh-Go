@@ -44,6 +44,28 @@ object RootMode {
     // only composes the fixed command text.
     private fun runSu(command: String, seconds: Long = 10): Boolean = runSuCommand(command, seconds)
 
+    /**
+     * Runs a fixed script in the host mount namespace. On this device `su -c` sees only the app's
+     * restricted namespace (no real /proc, no /data), so process scans, kills and chown fail there
+     * unless the script is entered through `nsenter -t 1 -m`. The script travels base64-encoded to
+     * avoid nested-shell quoting, in a root-only temp file that is always removed.
+     */
+    private fun isolated(script: String, seconds: Long = 15): Boolean = runSu(wrapIsolated(script), seconds)
+
+    private fun captureIsolated(script: String, seconds: Long = 10): String? = runSuCapture(wrapIsolated(script), seconds)
+
+    internal fun wrapIsolated(script: String): String {
+        val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_8))
+        val path = "/data/local/tmp/.dsh-root-" + System.nanoTime() + ".sh"
+        return "f=" + quote(path) + "; " +
+            "b64='base64 -d'; command -v base64 >/dev/null 2>&1 || b64='toybox base64 -d'; " +
+            "printf '%s' " + quote(encoded) + " | ${'$'}b64 > \"${'$'}f\" || exit 90; " +
+            "chmod 700 \"${'$'}f\" 2>/dev/null; " +
+            "if command -v nsenter >/dev/null 2>&1; then PATH=/system/bin:/system/xbin nsenter -t 1 -m -- /system/bin/sh \"${'$'}f\"; rc=${'$'}?; " +
+            "else PATH=/system/bin:/system/xbin /system/bin/sh \"${'$'}f\"; rc=${'$'}?; fi; " +
+            "rm -f \"${'$'}f\"; exit ${'$'}rc"
+    }
+
     fun quote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
     /** `KEY=VALUE ... exec argv...` for `su -c`, so su's env reset does not lose ours. */
@@ -68,7 +90,7 @@ object RootMode {
 
     /** Stop only this package's PRoot. A failed scan/signal leaves recovery pending. */
     fun stopProot(rootfs: File, executable: String): Boolean =
-        runSu(stopProotCommand(rootfs.canonicalPath, executable))
+        isolated(stopProotCommand(rootfs.canonicalPath, executable))
 
     internal fun stopProotCommand(root: String, executable: String, procRoot: String = "/proc"): String = """
         [ "${'$'}(id -u)" = 0 ] || exit 1
@@ -130,7 +152,7 @@ object RootMode {
     """.trimIndent()
 
     /** Give the guest-writable trees back after the root engine has stopped. */
-    fun reclaim(rootfs: File): Boolean = runSu(reclaimCommand(rootfs, android.os.Process.myUid()))
+    fun reclaim(rootfs: File): Boolean = isolated(reclaimCommand(rootfs, android.os.Process.myUid()))
 
     internal fun reclaimCommand(rootfs: File, uid: Int): String {
         val root = quote(rootfs.absolutePath)
@@ -142,7 +164,7 @@ object RootMode {
 
     /** Reclaim only the exact engine payload and its parent directories before an in-place upgrade.
      * Never traverse a symlinked parent (which could lead outside this rootfs). */
-    fun reclaimEngine(rootfs: File): Boolean = runSu(engineReclaimCommand(rootfs, android.os.Process.myUid()))
+    fun reclaimEngine(rootfs: File): Boolean = isolated(engineReclaimCommand(rootfs, android.os.Process.myUid()))
 
     internal fun engineReclaimCommand(rootfs: File, uid: Int): String {
         val paths = ENGINE_PATHS.map { File(rootfs, it) }
@@ -197,7 +219,7 @@ object RootMode {
      * and no ambiguity; a group equal to the app's own is never signalled.
      */
     fun stopProotGroups(rootfs: File): Boolean =
-        runSu(stopProotGroupsCommand(rootfs.canonicalPath, appProcessGroup()), 15)
+        isolated(stopProotGroupsCommand(rootfs.canonicalPath, appProcessGroup()), 15)
 
     internal fun stopProotGroupsCommand(root: String, appGroup: Int = 0, procRoot: String = "/proc"): String = """
         [ "${'$'}(id -u)" = 0 ] || exit 1
@@ -237,7 +259,7 @@ object RootMode {
     /** The process group of this rootfs's live PRoot, or null (none, unknown, or shared with the app). */
     fun prootGroup(rootfs: File): Int? {
         val app = appProcessGroup()
-        val text = runSuCapture(prootGroupCommand(rootfs.canonicalPath, app)) ?: return null
+        val text = captureIsolated(prootGroupCommand(rootfs.canonicalPath, app)) ?: return null
         val group = text.trim().toIntOrNull() ?: return null
         return group.takeIf { it > 0 && it != app }
     }
@@ -266,7 +288,7 @@ object RootMode {
     /** Kill one process group through su. Never signals the app's own group. */
     fun killGroup(pgid: Int): Boolean {
         if (pgid <= 0 || pgid == appProcessGroup()) return false
-        return runSu("kill -9 -$pgid 2>/dev/null", 10)
+        return isolated("kill -9 -$pgid 2>/dev/null", 10)
     }
 
     /** The `owned()` predicate shared by the group sweep and the group lookup. */
@@ -292,22 +314,6 @@ object RootMode {
         }
     """.trimIndent()
 
-    /** Runs fixed su text and returns stdout, or null when su is missing, times out, or fails. */
-    private fun runSuCapture(command: String, seconds: Long = 10): String? {
-        val su = suPath() ?: return null
-        return try {
-            val p = ProcessBuilder(su, "-c", command)
-                .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).start()
-            if (!p.waitFor(seconds, TimeUnit.SECONDS)) {
-                p.destroyForcibly()
-                return null
-            }
-            val text = p.inputStream.bufferedReader().use { it.readText() }
-            if (p.exitValue() == 0) text else null
-        } catch (_: Exception) {
-            null
-        }
-    }
 }
 
 /**

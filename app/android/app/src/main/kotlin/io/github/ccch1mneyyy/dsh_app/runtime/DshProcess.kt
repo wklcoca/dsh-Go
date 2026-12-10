@@ -838,3 +838,18 @@ internal fun runSuCommand(command: String, seconds: Long = 10): Boolean {
         }
     } catch (_: Exception) { false }
 }
+
+/** Runs a fixed `su -c` command and returns stdout, or null when su is missing, times out, or fails. */
+internal fun runSuCapture(command: String, seconds: Long = 10): String? {
+    val su = RootMode.suPath() ?: return null
+    return try {
+        val p = ProcessBuilder(su, "-c", command)
+            .redirectError(ProcessBuilder.Redirect.to(File("/dev/null"))).start()
+        if (!p.waitFor(seconds, TimeUnit.SECONDS)) {
+            p.destroyForcibly()
+            return null
+        }
+        val text = p.inputStream.bufferedReader().use { it.readText() }
+        if (p.exitValue() == 0) text else null
+    } catch (_: Exception) { null }
+}

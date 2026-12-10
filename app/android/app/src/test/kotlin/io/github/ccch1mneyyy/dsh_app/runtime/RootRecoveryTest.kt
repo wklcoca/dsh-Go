@@ -43,6 +43,15 @@ class RootRecoveryTest {
         assertEquals(PortAction.FALLBACK, portAction(initialFree = false, reclaimedOwnProot = false))
     }
 
+    @Test fun hostScriptsRunInsideTheInitMountNamespace() {
+        // su -c alone sees the app's restricted namespace; scans/kills must enter `nsenter -t 1 -m`.
+        val w = RootMode.wrapIsolated("echo hi")
+        assertTrue(w.contains("nsenter -t 1 -m"))
+        assertTrue(w.contains("base64 -d"))
+        assertTrue(w.contains("rm -f"))
+        assertFalse(w.contains("echo hi"))
+    }
+
     @Test fun anUnreadableProcessEntryNeverAbortsTheSweep() {
         // SELinux hides some /proc entries; "unknown" must mean "skip", not "fail the whole check".
         val group = RootMode.stopProotGroupsCommand("/data/user/0/app/files/runtime/rootfs", 9000)
